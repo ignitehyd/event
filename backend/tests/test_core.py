@@ -1025,3 +1025,147 @@ def test_support_request_and_admin_resolution_email(client: TestClient, monkeypa
     assert resolved.json()["status"] == "RESOLVED"
     assert len(sent_emails) == 3
 
+
+def test_admin_bootstrap_returns_full_payload_and_respects_event_scope(client: TestClient):
+    sa_headers = {"X-Test-User-Roles": "SUPER_ADMIN", "X-Test-User-Id": assign_test_staff("SUPER_ADMIN")}
+    boot = client.get(f"/api/v1/admin/bootstrap?event_id={EVENT_ID}", headers=sa_headers)
+    assert boot.status_code == 200
+    payload = boot.json()
+    assert payload["active_event_id"] == EVENT_ID
+    assert "metrics" in payload
+    assert "pricing_phases" in payload
+    assert "settings" in payload
+    assert "bookings" in payload
+    assert "finance" in payload
+    assert "staff" in payload
+
+    mgr_id = str(uuid.uuid4())
+    role = db.fetch_one("SELECT id FROM roles WHERE name = 'EVENT_MANAGER'")
+    db.execute("INSERT INTO staff_profiles (id, email, full_name, is_active) VALUES (%s, %s, %s, 1)", (mgr_id, "mgr-boot@example.com", "Mgr Boot"))
+    db.execute("INSERT INTO user_roles (id, user_id, role_id) VALUES (%s, %s, %s)", (str(uuid.uuid4()), mgr_id, role["id"]))
+    unassigned = client.get("/api/v1/admin/bootstrap", headers={"X-Test-User-Roles": "EVENT_MANAGER", "X-Test-User-Id": mgr_id})
+    assert unassigned.status_code == 404
+
+
+def test_self_service_payment_recovery_verifies_otp_and_issues_missing_ticket(client: TestClient, monkeypatch):
+    captured_otp = {}
+    sent_emails = []
+
+    monkeypatch.setattr(otp_service, "send_otp_email", lambda email, code: captured_otp.update({"checkout": code}))
+    monkeypatch.setattr(otp_service, "send_recovery_otp_email", lambda email, code: captured_otp.update({"recovery": code}))
+    monkeypatch.setattr(
+        payment_service,
+        "queue_and_send_ticket_email",
+        lambda booking, ticket, origin: sent_emails.append((booking["buyer_email"], ticket["id"])) or "outbox-1",
+    )
+
+    recovery_email = "recover-me@example.com"
+
+    # Create booking normally using BOOKING_CHECKOUT OTP
+    assert client.post("/api/v1/otp/send", json={"email": recovery_email}).status_code == 200
+    checkout_ver = client.post(
+        "/api/v1/otp/verify",
+        json={"email": recovery_email, "otp": captured_otp["checkout"]},
+    )
+    assert checkout_ver.status_code == 200
+    checkout_token = checkout_ver.json()["email_verification_token"]
+
+    # Checkout OTP token must be rejected by PAYMENT_RECOVERY endpoint
+    rejected = client.post(
+        "/api/v1/payments/recover-by-email",
+        json={"email": recovery_email, "email_verification_token": checkout_token},
+    )
+    assert rejected.status_code == 400
+
+    booking_res = client.post(
+        "/api/v1/bookings",
+        json={
+            "event_id": EVENT_ID,
+            "buyer_name": "Kavya Nair",
+            "buyer_email": recovery_email,
+            "buyer_phone": "9876543210",
+            "email_verification_token": checkout_token,
+            "items": [{"tier_id": STD_SINGLE_TIER_ID, "quantity": 1}],
+        },
+    )
+    assert booking_res.status_code == 200
+    booking = booking_res.json()
+    amount_paise = int(round(float(booking["total_amount"]) * 100))
+
+    db.execute(
+        """
+        INSERT INTO payments (id, booking_id, gateway, razorpay_order_id, amount, currency, status, idempotency_key)
+        VALUES (%s, %s, 'RAZORPAY', %s, %s, 'INR', 'CREATED', %s)
+        """,
+        (str(uuid.uuid4()), booking["booking_id"], "order_recover_123", booking["total_amount"], f"idem_{booking['booking_id']}"),
+    )
+
+    class FakeOrderApi:
+        def payments(self, order_id: str):
+            return {
+                "entity": "collection",
+                "count": 1,
+                "items": [
+                    {
+                        "id": "pay_recover_999",
+                        "order_id": order_id,
+                        "status": "captured",
+                        "amount": amount_paise,
+                        "currency": "INR",
+                    }
+                ],
+            }
+
+    class FakePaymentApi:
+        def fetch(self, payment_id: str):
+            return {}
+
+    class FakeRazorpayClient:
+        order = FakeOrderApi()
+        payment = FakePaymentApi()
+
+    monkeypatch.setattr(payment_service, "_get_razorpay_client", lambda: FakeRazorpayClient())
+
+    # Send & verify PAYMENT_RECOVERY OTP
+    otp_send = client.post("/api/v1/otp/send", json={"email": recovery_email, "purpose": "PAYMENT_RECOVERY"})
+    assert otp_send.status_code == 200
+    otp_ver = client.post(
+        "/api/v1/otp/verify",
+        json={"email": recovery_email, "otp": captured_otp["recovery"], "purpose": "PAYMENT_RECOVERY"},
+    )
+    assert otp_ver.status_code == 200
+    recovery_token = otp_ver.json()["email_verification_token"]
+
+    recovered = client.post(
+        "/api/v1/payments/recover-by-email",
+        json={"email": recovery_email, "email_verification_token": recovery_token},
+    )
+    assert recovered.status_code == 200
+    payload = recovered.json()
+    assert payload["status"] == "SUCCESS"
+    assert len(payload["tickets"]) == 1
+    recovered_ticket = payload["tickets"][0]
+    assert recovered_ticket["newly_issued"] is True
+    assert recovered_ticket["booking_id"] == booking["booking_id"]
+    assert len(sent_emails) == 1
+
+    # Verify recovered guest ticket is immediately downloadable
+    ticket_res = client.get(
+        f"/api/v1/tickets/{recovered_ticket['ticket_id']}?token={recovered_ticket['guest_token']}"
+    )
+    assert ticket_res.status_code == 200
+    assert ticket_res.json()["booking_ref"] == booking["booking_ref"]
+
+    # Verified email with no bookings returns NOT_FOUND
+    other_email = "nobody@example.com"
+    assert client.post("/api/v1/otp/send", json={"email": other_email, "purpose": "PAYMENT_RECOVERY"}).status_code == 200
+    other_ver = client.post(
+        "/api/v1/otp/verify",
+        json={"email": other_email, "otp": captured_otp["recovery"], "purpose": "PAYMENT_RECOVERY"},
+    )
+    missing = client.post(
+        "/api/v1/payments/recover-by-email",
+        json={"email": other_email, "email_verification_token": other_ver.json()["email_verification_token"]},
+    )
+    assert missing.status_code == 200
+    assert missing.json()["status"] == "NOT_FOUND"

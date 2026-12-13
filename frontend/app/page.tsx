@@ -27,6 +27,7 @@ import {
 } from "lucide-react";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
+import { VerifyPaymentModal } from "@/components/VerifyPaymentModal";
 import { apiFetch } from "@/lib/api";
 import type { EventCatalog, TicketTier } from "@/lib/types";
 
@@ -134,6 +135,7 @@ export default function HomePage() {
   const [verifyingPayment, setVerifyingPayment] = useState(false);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
   const [pendingCheckout, setPendingCheckout] = useState<PendingCheckoutOrder | null>(null);
+  const [verifyModalOpen, setVerifyModalOpen] = useState(false);
 
   const loadCatalog = async (code?: string) => {
     try {
@@ -504,7 +506,7 @@ export default function HomePage() {
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-4 pt-1">
+            <div className="flex flex-wrap items-center gap-3 pt-1">
               <a
                 href="#tickets"
                 className="inline-flex items-center gap-2 rounded-2xl bg-gradient-to-r from-amber-500 to-orange-500 px-7 py-3.5 text-sm font-extrabold text-zinc-950 shadow-xl shadow-amber-500/25 transition hover:brightness-110 active:scale-95"
@@ -512,6 +514,15 @@ export default function HomePage() {
                 Book Passes Now
                 <ArrowRight className="h-4 w-4" />
               </a>
+              <button
+                type="button"
+                suppressHydrationWarning
+                onClick={() => setVerifyModalOpen(true)}
+                className="inline-flex items-center gap-2 rounded-2xl border border-amber-500/40 bg-zinc-900/90 px-5 py-3.5 text-sm font-bold text-amber-300 shadow-lg transition hover:border-amber-400 hover:bg-zinc-800 active:scale-95"
+              >
+                <ShieldCheck className="h-4 w-4 text-amber-400" />
+                Verify Payment &amp; Download Ticket
+              </button>
               <span className="text-xs font-medium text-zinc-400">
                 Early Bird pricing live • Limited quota
               </span>
@@ -1004,6 +1015,8 @@ export default function HomePage() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      <VerifyPaymentModal isOpen={verifyModalOpen} onClose={() => setVerifyModalOpen(false)} />
 
       <SiteFooter />
     </div>

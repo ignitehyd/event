@@ -1,5 +1,4 @@
-from typing import Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, EmailStr, Field
 
 
 class CreateOrderRequest(BaseModel):
@@ -13,3 +12,8 @@ class VerifyPaymentRequest(BaseModel):
     razorpay_order_id: str
     razorpay_payment_id: str
     razorpay_signature: str
+
+
+class RecoverTicketByEmailRequest(BaseModel):
+    email: EmailStr
+    email_verification_token: str = Field(..., min_length=10)

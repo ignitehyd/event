@@ -19,6 +19,7 @@ class DatabaseManager:
         self.sqlite_path = os.getenv("SQLITE_DB_PATH", "ignite_hyd_dev.db")
         self._pg_pool = None
         self._pg_pool_lock = threading.Lock()
+        self._pg_sem = threading.BoundedSemaphore(4)
         if self.use_sqlite:
             self._init_sqlite()
 
@@ -491,7 +492,7 @@ class DatabaseManager:
                         raise RuntimeError("DATABASE_URL is not configured.")
                     self._pg_pool = psycopg2.pool.ThreadedConnectionPool(
                         minconn=1,
-                        maxconn=10,
+                        maxconn=4,
                         dsn=settings.DATABASE_URL,
                         cursor_factory=psycopg2.extras.RealDictCursor,
                         connect_timeout=10,
@@ -502,12 +503,18 @@ class DatabaseManager:
                     )
         return self._pg_pool
 
-    def _get_pg_conn(self):
+    def warmup_pool(self) -> None:
+        if not self.use_sqlite and settings.DATABASE_URL:
+            self._get_pg_pool()
+
+    def _get_pg_conn(self, autocommit: bool = False):
         pool = self._get_pg_pool()
         conn = pool.getconn()
         if conn.closed:
             pool.putconn(conn, close=True)
             conn = pool.getconn()
+        if conn.autocommit != autocommit:
+            conn.autocommit = autocommit
         return conn
 
     def _adapt_sql(self, sql: str) -> str:
@@ -533,42 +540,98 @@ class DatabaseManager:
         else:
             import psycopg2
 
+            if not self._pg_sem.acquire(timeout=15):
+                raise RuntimeError("Timed out waiting for a database connection.")
             pool = self._get_pg_pool()
-            conn = self._get_pg_conn()
+            conn = None
             broken = False
             try:
+                conn = self._get_pg_conn(autocommit=False)
                 yield conn
                 conn.commit()
             except (psycopg2.OperationalError, psycopg2.InterfaceError):
                 broken = True
-                if not conn.closed:
+                if conn is not None and not conn.closed:
                     try:
                         conn.rollback()
                     except Exception:
                         pass
                 raise
             except Exception:
-                if not conn.closed:
+                if conn is not None and not conn.closed:
                     conn.rollback()
                 raise
             finally:
-                pool.putconn(conn, close=bool(broken or conn.closed))
+                try:
+                    if conn is not None:
+                        pool.putconn(conn, close=bool(broken or conn.closed))
+                finally:
+                    self._pg_sem.release()
+
+    @contextmanager
+    def read_connection(self):
+        if self.use_sqlite:
+            with self.connection() as conn:
+                yield conn
+        else:
+            import psycopg2
+
+            if not self._pg_sem.acquire(timeout=15):
+                raise RuntimeError("Timed out waiting for a database connection.")
+            pool = self._get_pg_pool()
+            conn = None
+            broken = False
+            try:
+                conn = self._get_pg_conn(autocommit=True)
+                yield conn
+            except (psycopg2.OperationalError, psycopg2.InterfaceError):
+                broken = True
+                raise
+            finally:
+                try:
+                    if conn is not None:
+                        if not broken and not conn.closed:
+                            try:
+                                conn.autocommit = False
+                            except Exception:
+                                broken = True
+                        pool.putconn(conn, close=bool(broken or conn.closed))
+                finally:
+                    self._pg_sem.release()
+
+    def query_all(self, conn: Any, sql: str, params: Tuple[Any, ...] = ()) -> List[Dict[str, Any]]:
+        q = self._adapt_sql(sql)
+        cur = conn.cursor()
+        cur.execute(q, params)
+        rows = cur.fetchall()
+        return [dict(r) for r in rows]
+
+    def query_one(self, conn: Any, sql: str, params: Tuple[Any, ...] = ()) -> Optional[Dict[str, Any]]:
+        q = self._adapt_sql(sql)
+        cur = conn.cursor()
+        cur.execute(q, params)
+        row = cur.fetchone()
+        return dict(row) if row else None
 
     def fetch_all(self, sql: str, params: Tuple[Any, ...] = ()) -> List[Dict[str, Any]]:
-        q = self._adapt_sql(sql)
-        with self.connection() as conn:
-            cur = conn.cursor()
-            cur.execute(q, params)
-            rows = cur.fetchall()
-            return [dict(r) for r in rows]
+        for attempt in range(2):
+            try:
+                with self.read_connection() as conn:
+                    return self.query_all(conn, sql, params)
+            except Exception as exc:
+                if attempt == 0 and not self.use_sqlite and exc.__class__.__name__ in ("OperationalError", "InterfaceError"):
+                    continue
+                raise
 
     def fetch_one(self, sql: str, params: Tuple[Any, ...] = ()) -> Optional[Dict[str, Any]]:
-        q = self._adapt_sql(sql)
-        with self.connection() as conn:
-            cur = conn.cursor()
-            cur.execute(q, params)
-            row = cur.fetchone()
-            return dict(row) if row else None
+        for attempt in range(2):
+            try:
+                with self.read_connection() as conn:
+                    return self.query_one(conn, sql, params)
+            except Exception as exc:
+                if attempt == 0 and not self.use_sqlite and exc.__class__.__name__ in ("OperationalError", "InterfaceError"):
+                    continue
+                raise
 
     def execute(self, sql: str, params: Tuple[Any, ...] = ()) -> int:
         q = self._adapt_sql(sql)

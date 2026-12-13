@@ -11,6 +11,7 @@ from fastapi import HTTPException, status
 
 from app.config import settings
 from app.db import db
+from app.middleware.auth import invalidate_event_scope_cache, invalidate_staff_cache
 from app.schemas.admin import (
     AssignEventManagersRequest,
     AssignEventStaffRequest,
@@ -99,10 +100,24 @@ def set_convenience_fee(req: ConvenienceFeeRequest, actor_id: str) -> Dict[str, 
     return {"enabled": req.enabled, "type": req.type, "value": req.value}
 
 
-def get_admin_settings() -> Dict[str, Any]:
+def get_admin_settings(conn: Any = None) -> Dict[str, Any]:
+    if conn is None:
+        return {
+            "early_bird_global": get_system_setting("early_bird_global", {"enabled": True, "require_access_code": False}),
+            "convenience_fee": get_system_setting("convenience_fee", {"enabled": True, "type": "PERCENTAGE", "value": 2.5}),
+        }
+    rows = db.query_all(
+        conn,
+        "SELECT key, value FROM system_settings WHERE key IN (%s, %s)",
+        ("early_bird_global", "convenience_fee"),
+    )
+    by_key = {
+        row["key"]: (json.loads(row["value"]) if isinstance(row["value"], str) else row["value"])
+        for row in rows
+    }
     return {
-        "early_bird_global": get_system_setting("early_bird_global", {"enabled": True, "require_access_code": False}),
-        "convenience_fee": get_system_setting("convenience_fee", {"enabled": True, "type": "PERCENTAGE", "value": 2.5}),
+        "early_bird_global": by_key.get("early_bird_global", {"enabled": True, "require_access_code": False}),
+        "convenience_fee": by_key.get("convenience_fee", {"enabled": True, "type": "PERCENTAGE", "value": 2.5}),
     }
 
 
@@ -326,14 +341,13 @@ def update_event(event_id: str, req: UpdateEventRequest, actor_id: str) -> Dict[
     return db.fetch_one("SELECT * FROM events WHERE id = %s", (event_id,))
 
 
-def get_dashboard_metrics(event_id: Optional[str] = None) -> Dict[str, Any]:
+def get_dashboard_metrics(event_id: Optional[str] = None, conn: Any = None) -> Dict[str, Any]:
     b_event_cond = "AND event_id = %s" if event_id else ""
     pr_event_cond = "AND b.event_id = %s" if event_id else ""
     t_event_cond = "WHERE event_id = %s" if event_id else ""
     scalar_params = (event_id,) * 9 if event_id else ()
 
-    summary = db.fetch_one(
-        f"""
+    summary_sql = f"""
         SELECT
             (SELECT COUNT(*) FROM bookings WHERE status IN ('PAID', 'OFFLINE_PAID') {b_event_cond}) AS paid_bookings,
             (SELECT COALESCE(SUM(total_amount), 0) FROM bookings WHERE status IN ('PAID', 'OFFLINE_PAID') {b_event_cond}) AS total_revenue,
@@ -344,11 +358,8 @@ def get_dashboard_metrics(event_id: Optional[str] = None) -> Dict[str, Any]:
             (SELECT COALESCE(SUM(admits_total), 0) FROM tickets {t_event_cond}) AS total_admits_sold,
             (SELECT COALESCE(SUM(admits_used), 0) FROM tickets {t_event_cond}) AS total_checked_in,
             (SELECT COALESCE(SUM(quantity), 0) FROM food_checkins {t_event_cond}) AS total_food_claimed
-        """,
-        scalar_params,
-    )
-    tier_breakdown = db.fetch_all(
-        """
+    """
+    tier_sql = """
         SELECT tc.code AS category_code, tt.code AS tier_code, tt.name AS tier_name,
                COALESCE(SUM(CASE WHEN b.status IN ('PAID', 'OFFLINE_PAID') THEN bi.quantity ELSE 0 END), 0) AS passes_sold,
                COALESCE(SUM(CASE WHEN b.status IN ('PAID', 'OFFLINE_PAID') THEN bi.line_total ELSE 0 END), 0) AS revenue
@@ -359,10 +370,16 @@ def get_dashboard_metrics(event_id: Optional[str] = None) -> Dict[str, Any]:
         {tier_where}
         GROUP BY tc.code, tt.code, tt.name, tc.display_order, tt.display_order
         ORDER BY tc.display_order, tt.display_order
-        """
-        .format(tier_where="WHERE tc.event_id = %s" if event_id else ""),
-        (event_id,) if event_id else (),
-    )
+    """.format(tier_where="WHERE tc.event_id = %s" if event_id else "")
+    tier_params = (event_id,) if event_id else ()
+
+    if conn is not None:
+        summary = db.query_one(conn, summary_sql, scalar_params)
+        tier_breakdown = db.query_all(conn, tier_sql, tier_params)
+    else:
+        with db.read_connection() as read_conn:
+            summary = db.query_one(read_conn, summary_sql, scalar_params)
+            tier_breakdown = db.query_all(read_conn, tier_sql, tier_params)
     return {
         "paid_bookings": int(summary["paid_bookings"] or 0),
         "payment_review_count": int(summary["payment_review_count"] or 0),
@@ -451,85 +468,102 @@ def _report_filters(event_id: str, search: Optional[str] = None) -> tuple[str, t
     return " AND ".join(clauses), tuple(params)
 
 
+def _extract_window_total(rows: List[Dict[str, Any]], count_sql: str, count_params: tuple, offset: int, conn: Any) -> int:
+    if rows:
+        total = int(rows[0].get("total_count") or 0)
+        for row in rows:
+            row.pop("total_count", None)
+        return total
+    if offset == 0:
+        return 0
+    count_row = db.query_one(conn, count_sql, count_params)
+    return int((count_row or {}).get("total") or 0)
+
+
 def list_attendee_report(event_id: str, limit: int, offset: int, search: Optional[str] = None) -> Dict[str, Any]:
     where, params = _report_filters(event_id, search)
     where += " AND b.status IN ('PAID', 'OFFLINE_PAID')"
-    total = db.fetch_one(f"SELECT COUNT(*) AS total FROM bookings b WHERE {where}", params)
-    rows = db.fetch_all(
-        f"""
-        SELECT b.id AS booking_id, b.booking_ref, b.buyer_name, b.buyer_email, b.buyer_phone,
-               b.status AS booking_status, b.payment_method, b.total_amount, b.created_at,
-               t.id AS ticket_id, t.ticket_code, t.admits_total, t.admits_used, t.status AS ticket_status
-        FROM bookings b
-        LEFT JOIN tickets t ON t.booking_id = b.id
-        WHERE {where}
-        ORDER BY b.created_at DESC, b.id
-        LIMIT %s OFFSET %s
-        """,
-        (*params, limit, offset),
-    )
-    return {"attendees": rows, "total": int(total["total"] or 0), "limit": limit, "offset": offset}
+    with db.read_connection() as conn:
+        rows = db.query_all(
+            conn,
+            f"""
+            SELECT b.id AS booking_id, b.booking_ref, b.buyer_name, b.buyer_email, b.buyer_phone,
+                   b.status AS booking_status, b.payment_method, b.total_amount, b.created_at,
+                   t.id AS ticket_id, t.ticket_code, t.admits_total, t.admits_used, t.status AS ticket_status,
+                   COUNT(*) OVER() AS total_count
+            FROM bookings b
+            LEFT JOIN tickets t ON t.booking_id = b.id
+            WHERE {where}
+            ORDER BY b.created_at DESC, b.id
+            LIMIT %s OFFSET %s
+            """,
+            (*params, limit, offset),
+        )
+        total = _extract_window_total(rows, f"SELECT COUNT(*) AS total FROM bookings b WHERE {where}", params, offset, conn)
+    return {"attendees": rows, "total": total, "limit": limit, "offset": offset}
 
 
 def list_gate_report(event_id: str, limit: int, offset: int, search: Optional[str] = None) -> Dict[str, Any]:
     where, params = _report_filters(event_id, search)
-    total = db.fetch_one(
-        f"""
-        SELECT COUNT(*) AS total FROM gate_checkins g
-        JOIN tickets t ON t.id = g.ticket_id
-        JOIN bookings b ON b.id = t.booking_id
-        WHERE {where}
-        """,
-        params,
-    )
-    rows = db.fetch_all(
-        f"""
-        SELECT g.id, g.event_id, g.ticket_id, t.ticket_code, b.booking_ref,
-               b.buyer_name, b.buyer_email, g.headcount_entered, g.method,
-               g.gate_location, g.notes, g.scanned_at, sp.full_name AS staff_name
-        FROM gate_checkins g
-        JOIN tickets t ON t.id = g.ticket_id
-        JOIN bookings b ON b.id = t.booking_id
-        LEFT JOIN staff_profiles sp ON sp.id = g.validated_by
-        WHERE {where}
-        ORDER BY g.scanned_at DESC, g.id
-        LIMIT %s OFFSET %s
-        """,
-        (*params, limit, offset),
-    )
-    return {"gate_entries": rows, "total": int(total["total"] or 0), "limit": limit, "offset": offset}
+    with db.read_connection() as conn:
+        rows = db.query_all(
+            conn,
+            f"""
+            SELECT g.id, g.event_id, g.ticket_id, t.ticket_code, b.booking_ref,
+                   b.buyer_name, b.buyer_email, g.headcount_entered, g.method,
+                   g.gate_location, g.notes, g.scanned_at, sp.full_name AS staff_name,
+                   COUNT(*) OVER() AS total_count
+            FROM gate_checkins g
+            JOIN tickets t ON t.id = g.ticket_id
+            JOIN bookings b ON b.id = t.booking_id
+            LEFT JOIN staff_profiles sp ON sp.id = g.validated_by
+            WHERE {where}
+            ORDER BY g.scanned_at DESC, g.id
+            LIMIT %s OFFSET %s
+            """,
+            (*params, limit, offset),
+        )
+        total = _extract_window_total(
+            rows,
+            f"SELECT COUNT(*) AS total FROM gate_checkins g JOIN tickets t ON t.id = g.ticket_id JOIN bookings b ON b.id = t.booking_id WHERE {where}",
+            params,
+            offset,
+            conn,
+        )
+    return {"gate_entries": rows, "total": total, "limit": limit, "offset": offset}
 
 
 def list_food_report(event_id: str, limit: int, offset: int, search: Optional[str] = None) -> Dict[str, Any]:
     where, params = _report_filters(event_id, search)
-    total = db.fetch_one(
-        f"""
-        SELECT COUNT(*) AS total FROM food_checkins fc
-        JOIN tickets t ON t.id = fc.ticket_id
-        JOIN bookings b ON b.id = t.booking_id
-        WHERE {where}
-        """,
-        params,
-    )
-    rows = db.fetch_all(
-        f"""
-        SELECT fc.id, fc.event_id, fc.ticket_id, t.ticket_code, b.booking_ref,
-               b.buyer_name, b.buyer_email, fc.quantity, fc.method, fc.counter,
-               fc.notes, fc.claimed_at, sp.full_name AS staff_name
-        FROM food_checkins fc
-        JOIN tickets t ON t.id = fc.ticket_id
-        JOIN bookings b ON b.id = t.booking_id
-        LEFT JOIN staff_profiles sp ON sp.id = fc.validated_by
-        WHERE {where}
-        ORDER BY fc.claimed_at DESC, fc.id
-        LIMIT %s OFFSET %s
-        """,
-        (*params, limit, offset),
-    )
-    return {"food_claims": rows, "total": int(total["total"] or 0), "limit": limit, "offset": offset}
+    with db.read_connection() as conn:
+        rows = db.query_all(
+            conn,
+            f"""
+            SELECT fc.id, fc.event_id, fc.ticket_id, t.ticket_code, b.booking_ref,
+                   b.buyer_name, b.buyer_email, fc.quantity, fc.method, fc.counter,
+                   fc.notes, fc.claimed_at, sp.full_name AS staff_name,
+                   COUNT(*) OVER() AS total_count
+            FROM food_checkins fc
+            JOIN tickets t ON t.id = fc.ticket_id
+            JOIN bookings b ON b.id = t.booking_id
+            LEFT JOIN staff_profiles sp ON sp.id = fc.validated_by
+            WHERE {where}
+            ORDER BY fc.claimed_at DESC, fc.id
+            LIMIT %s OFFSET %s
+            """,
+            (*params, limit, offset),
+        )
+        total = _extract_window_total(
+            rows,
+            f"SELECT COUNT(*) AS total FROM food_checkins fc JOIN tickets t ON t.id = fc.ticket_id JOIN bookings b ON b.id = t.booking_id WHERE {where}",
+            params,
+            offset,
+            conn,
+        )
+    return {"food_claims": rows, "total": total, "limit": limit, "offset": offset}
 
 
-def get_finance_report(event_id: str, start_date: Optional[str], end_date: Optional[str]) -> Dict[str, Any]:
+def get_finance_report(event_id: str, start_date: Optional[str], end_date: Optional[str], conn: Any = None) -> Dict[str, Any]:
     filters = ["event_id = %s", "status IN ('PAID', 'OFFLINE_PAID')"]
     params: list = [event_id]
     if start_date:
@@ -539,19 +573,15 @@ def get_finance_report(event_id: str, start_date: Optional[str], end_date: Optio
         filters.append("DATE(created_at) <= %s")
         params.append(end_date)
     where = " AND ".join(filters)
-    daily = db.fetch_all(
-        f"""
+    daily_sql = f"""
         SELECT DATE(created_at) AS report_date, payment_method,
                COUNT(*) AS booking_count, COALESCE(SUM(total_amount), 0) AS revenue
         FROM bookings
         WHERE {where}
         GROUP BY DATE(created_at), payment_method
         ORDER BY DATE(created_at) DESC, payment_method
-        """,
-        tuple(params),
-    )
-    collectors = db.fetch_all(
-        f"""
+    """
+    collectors_sql = f"""
         SELECT sp.id AS staff_id, sp.full_name AS staff_name, sp.email,
                COUNT(b.id) AS booking_count, COALESCE(SUM(b.total_amount), 0) AS collected
         FROM bookings b
@@ -563,23 +593,26 @@ def get_finance_report(event_id: str, start_date: Optional[str], end_date: Optio
           {("AND DATE(b.created_at) <= %s" if end_date else "")}
         GROUP BY sp.id, sp.full_name, sp.email
         ORDER BY collected DESC, sp.full_name
-        """,
-        tuple([event_id] + ([start_date] if start_date else []) + ([end_date] if end_date else [])),
-    )
-    totals = db.fetch_one(
-        f"""
-        SELECT COUNT(*) AS bookings, COALESCE(SUM(total_amount), 0) AS revenue,
-               COALESCE(SUM(CASE WHEN payment_method = 'ONLINE' THEN total_amount ELSE 0 END), 0) AS online_revenue,
-               COALESCE(SUM(CASE WHEN payment_method = 'OFFLINE_CASH' THEN total_amount ELSE 0 END), 0) AS offline_revenue
-        FROM bookings WHERE {where}
-        """,
-        tuple(params),
-    )
+    """
+    collectors_params = tuple([event_id] + ([start_date] if start_date else []) + ([end_date] if end_date else []))
+
+    if conn is not None:
+        daily = db.query_all(conn, daily_sql, tuple(params))
+        collectors = db.query_all(conn, collectors_sql, collectors_params)
+    else:
+        with db.read_connection() as read_conn:
+            daily = db.query_all(read_conn, daily_sql, tuple(params))
+            collectors = db.query_all(read_conn, collectors_sql, collectors_params)
+
+    total_bookings = sum(int(row["booking_count"] or 0) for row in daily)
+    total_revenue = sum(float(row["revenue"] or 0) for row in daily)
+    online_revenue = sum(float(row["revenue"] or 0) for row in daily if row.get("payment_method") == "ONLINE")
+    offline_revenue = sum(float(row["revenue"] or 0) for row in daily if row.get("payment_method") == "OFFLINE_CASH")
     return {
-        "bookings": int(totals["bookings"] or 0),
-        "revenue": float(totals["revenue"] or 0),
-        "online_revenue": float(totals["online_revenue"] or 0),
-        "offline_revenue": float(totals["offline_revenue"] or 0),
+        "bookings": total_bookings,
+        "revenue": round(total_revenue, 2),
+        "online_revenue": round(online_revenue, 2),
+        "offline_revenue": round(offline_revenue, 2),
         "daily": daily,
         "collectors": collectors,
     }
@@ -750,6 +783,7 @@ def create_staff_account(req: CreateStaffRequest) -> Dict[str, Any]:
         (user_id, req.email.lower(), req.full_name, req.phone),
     )
     _assign_roles(user_id, req.roles)
+    invalidate_staff_cache(user_id)
     return {"id": user_id, "email": req.email.lower(), "full_name": req.full_name, "roles": req.roles}
 
 
@@ -801,6 +835,7 @@ def update_staff_roles(user_id: str, req: UpdateStaffRolesRequest, actor_id: str
                 json.dumps({"before": previous_roles, "after": next_roles}),
             ),
         )
+    invalidate_staff_cache(user_id)
     return {**profile, "roles": next_roles}
 
 
@@ -879,9 +914,448 @@ def assign_event_staff(event_id: str, req: AssignEventStaffRequest, actor_id: st
             json.dumps([{"user_id": user_id, "role_name": role_name} for user_id, role_name in unique_assignments]),
         ),
     )
+    invalidate_event_scope_cache()
     return {
         "event_id": event_id,
         "assignments": [{"user_id": user_id, "role_name": role_name} for user_id, role_name in unique_assignments],
+    }
+
+
+def _get_admin_bootstrap_pg(
+    staff: Dict[str, Any],
+    requested_event_id: Optional[str],
+    is_admin: bool,
+    is_super_admin: bool,
+) -> Dict[str, Any]:
+    validated_req_eid: Optional[str] = None
+    if requested_event_id:
+        try:
+            validated_req_eid = str(uuid.UUID(requested_event_id))
+        except ValueError:
+            validated_req_eid = "00000000-0000-0000-0000-000000000000"
+
+    sql = """
+    WITH scoped_events AS (
+        SELECT e.*
+        FROM events e
+        WHERE %s
+           OR EXISTS (
+               SELECT 1 FROM event_staff_assignments a
+               WHERE a.event_id = e.id AND a.user_id = CAST(%s AS UUID) AND a.role_name = 'EVENT_MANAGER'
+           )
+           OR EXISTS (
+               SELECT 1 FROM event_managers m
+               WHERE m.event_id = e.id AND m.user_id = CAST(%s AS UUID)
+           )
+        ORDER BY e.start_time DESC
+    ),
+    active_ev AS (
+        SELECT id
+        FROM scoped_events
+        WHERE (%s IS NOT NULL AND id = CAST(%s AS UUID))
+           OR (%s IS NULL)
+        ORDER BY (slug = 'ignite-hyd-nye') DESC, start_time DESC
+        LIMIT 1
+    )
+    SELECT json_build_object(
+        'events', COALESCE((SELECT json_agg(row_to_json(se)) FROM scoped_events se), '[]'::json),
+        'active_event_id', (SELECT id::text FROM active_ev),
+        'metrics', json_build_object(
+            'paid_bookings', (SELECT COUNT(*) FROM bookings WHERE status IN ('PAID', 'OFFLINE_PAID') AND event_id = (SELECT id FROM active_ev)),
+            'total_revenue', (SELECT COALESCE(SUM(total_amount), 0) FROM bookings WHERE status IN ('PAID', 'OFFLINE_PAID') AND event_id = (SELECT id FROM active_ev)),
+            'offline_bookings', (SELECT COUNT(*) FROM bookings WHERE status = 'OFFLINE_PAID' AND event_id = (SELECT id FROM active_ev)),
+            'offline_revenue', (SELECT COALESCE(SUM(total_amount), 0) FROM bookings WHERE status = 'OFFLINE_PAID' AND event_id = (SELECT id FROM active_ev)),
+            'payment_review_count', (SELECT COUNT(*) FROM payments p JOIN bookings b ON b.id = p.booking_id WHERE p.status = 'PAID_REVIEW' AND b.event_id = (SELECT id FROM active_ev)),
+            'total_passes', (SELECT COUNT(*) FROM tickets WHERE event_id = (SELECT id FROM active_ev)),
+            'total_admits_sold', (SELECT COALESCE(SUM(admits_total), 0) FROM tickets WHERE event_id = (SELECT id FROM active_ev)),
+            'total_checked_in', (SELECT COALESCE(SUM(admits_used), 0) FROM tickets WHERE event_id = (SELECT id FROM active_ev)),
+            'total_food_claimed', (SELECT COALESCE(SUM(quantity), 0) FROM food_checkins WHERE event_id = (SELECT id FROM active_ev)),
+            'tier_breakdown', COALESCE((
+                SELECT json_agg(row_to_json(tb)) FROM (
+                    SELECT tc.code AS category_code, tt.code AS tier_code, tt.name AS tier_name,
+                           COALESCE(SUM(CASE WHEN b.status IN ('PAID', 'OFFLINE_PAID') THEN bi.quantity ELSE 0 END), 0) AS passes_sold,
+                           COALESCE(SUM(CASE WHEN b.status IN ('PAID', 'OFFLINE_PAID') THEN bi.line_total ELSE 0 END), 0) AS revenue
+                    FROM ticket_tiers tt
+                    JOIN ticket_categories tc ON tc.id = tt.category_id
+                    LEFT JOIN booking_items bi ON bi.tier_id = tt.id
+                    LEFT JOIN bookings b ON b.id = bi.booking_id AND b.status IN ('PAID', 'OFFLINE_PAID')
+                    WHERE tc.event_id = (SELECT id FROM active_ev)
+                    GROUP BY tc.code, tt.code, tt.name, tc.display_order, tt.display_order
+                    ORDER BY tc.display_order, tt.display_order
+                ) tb
+            ), '[]'::json)
+        ),
+        'pricing_phases', COALESCE((
+            SELECT json_agg(row_to_json(p)) FROM (
+                SELECT tpp.*, tt.code AS tier_code, tt.name AS tier_name, tt.admits_count,
+                       tc.code AS category_code, tc.name AS category_name
+                FROM tier_pricing_phases tpp
+                JOIN ticket_tiers tt ON tt.id = tpp.tier_id
+                JOIN ticket_categories tc ON tc.id = tt.category_id
+                WHERE tc.event_id = (SELECT id FROM active_ev)
+                ORDER BY tc.display_order, tt.display_order, tpp.phase_type
+            ) p
+        ), '[]'::json),
+        'settings', COALESCE((SELECT json_object_agg(key, value) FROM system_settings WHERE key IN ('early_bird_global', 'convenience_fee')), '{}'::json),
+        'bookings', COALESCE((
+            SELECT json_agg(row_to_json(bk)) FROM (
+                SELECT b.id, b.booking_ref, b.event_id, b.buyer_name, b.buyer_email, b.buyer_phone,
+                       b.email_verified_at, b.subtotal_amount, b.convenience_fee, b.total_amount,
+                       b.status, b.payment_method, b.created_by_staff_id, b.created_at, b.updated_at,
+                       t.id AS ticket_id, t.ticket_code, t.admits_total, t.admits_used, t.status AS ticket_status
+                FROM bookings b
+                LEFT JOIN tickets t ON t.booking_id = b.id
+                WHERE b.event_id = (SELECT id FROM active_ev)
+                ORDER BY b.created_at DESC
+                LIMIT 200
+            ) bk
+        ), '[]'::json),
+        'audit_logs', COALESCE((
+            SELECT json_agg(row_to_json(al_row)) FROM (
+                SELECT al.id, al.action, al.entity_type, al.entity_id, al.metadata,
+                       al.ip_address, al.created_at, sp.full_name AS actor_name
+                FROM audit_logs al
+                LEFT JOIN staff_profiles sp ON sp.id = al.actor_id
+                WHERE al.entity_id IN (SELECT CAST(id AS TEXT) FROM bookings WHERE event_id = (SELECT id FROM active_ev))
+                   OR al.entity_id IN (
+                       SELECT CAST(tpp.id AS TEXT) FROM tier_pricing_phases tpp
+                       JOIN ticket_tiers tt ON tt.id = tpp.tier_id
+                       JOIN ticket_categories tc ON tc.id = tt.category_id
+                       WHERE tc.event_id = (SELECT id FROM active_ev)
+                   )
+                   OR al.entity_id IN (
+                       SELECT CAST(p.id AS TEXT) FROM payments p
+                       JOIN bookings b ON b.id = p.booking_id
+                       WHERE b.event_id = (SELECT id FROM active_ev)
+                   )
+                   OR al.entity_id IN (
+                       SELECT CAST(fs.id AS TEXT) FROM finance_settlements fs WHERE fs.event_id = (SELECT id FROM active_ev)
+                   )
+                   OR al.entity_id = (SELECT id::text FROM active_ev)
+                ORDER BY al.created_at DESC
+                LIMIT 200
+            ) al_row
+        ), '[]'::json),
+        'finance_daily', COALESCE((
+            SELECT json_agg(row_to_json(fd)) FROM (
+                SELECT DATE(created_at) AS report_date, payment_method,
+                       COUNT(*) AS booking_count, COALESCE(SUM(total_amount), 0) AS revenue
+                FROM bookings
+                WHERE event_id = (SELECT id FROM active_ev) AND status IN ('PAID', 'OFFLINE_PAID')
+                GROUP BY DATE(created_at), payment_method
+                ORDER BY DATE(created_at) DESC, payment_method
+            ) fd
+        ), '[]'::json),
+        'finance_collectors', COALESCE((
+            SELECT json_agg(row_to_json(fc)) FROM (
+                SELECT sp.id AS staff_id, sp.full_name AS staff_name, sp.email,
+                       COUNT(b.id) AS booking_count, COALESCE(SUM(b.total_amount), 0) AS collected
+                FROM bookings b
+                LEFT JOIN staff_profiles sp ON sp.id = b.created_by_staff_id
+                WHERE b.event_id = (SELECT id FROM active_ev) AND b.status = 'OFFLINE_PAID'
+                  AND b.payment_method = 'OFFLINE_CASH'
+                  AND b.created_by_staff_id IS NOT NULL
+                GROUP BY sp.id, sp.full_name, sp.email
+                ORDER BY collected DESC, sp.full_name
+            ) fc
+        ), '[]'::json),
+        'payment_reviews', COALESCE((
+            SELECT json_agg(row_to_json(pr)) FROM (
+                SELECT p.id AS payment_id, p.razorpay_order_id, p.razorpay_payment_id,
+                       p.amount, p.currency, p.status AS payment_status, p.updated_at,
+                       b.id AS booking_id, b.booking_ref, b.buyer_name, b.buyer_email,
+                       b.status AS booking_status, b.created_at, e.title AS event_title
+                FROM payments p
+                JOIN bookings b ON b.id = p.booking_id
+                JOIN events e ON e.id = b.event_id
+                WHERE p.status = 'PAID_REVIEW' AND b.event_id = (SELECT id FROM active_ev)
+                ORDER BY p.updated_at DESC
+                LIMIT 100
+            ) pr
+        ), '[]'::json),
+        'settlements', CASE WHEN %s THEN COALESCE((
+            SELECT json_agg(row_to_json(s_row)) FROM (
+                SELECT fs.*, sp.full_name AS creator_name, rp.full_name AS reverser_name
+                FROM finance_settlements fs
+                LEFT JOIN staff_profiles sp ON sp.id = fs.created_by
+                LEFT JOIN staff_profiles rp ON rp.id = fs.reversed_by
+                WHERE fs.event_id = (SELECT id FROM active_ev)
+                ORDER BY fs.settlement_date DESC, fs.created_at DESC
+                LIMIT 200
+            ) s_row
+        ), '[]'::json) ELSE '[]'::json END,
+        'staff', CASE WHEN %s THEN COALESCE((
+            SELECT json_agg(row_to_json(st)) FROM (
+                SELECT sp.id, sp.email, sp.full_name, sp.phone, sp.is_active, sp.created_at,
+                       COALESCE(ARRAY_AGG(r.name) FILTER (WHERE r.name IS NOT NULL), ARRAY[]::varchar[]) AS roles
+                FROM staff_profiles sp
+                LEFT JOIN user_roles ur ON ur.user_id = sp.id
+                LEFT JOIN roles r ON r.id = ur.role_id
+                GROUP BY sp.id
+                ORDER BY sp.created_at DESC
+            ) st
+        ), '[]'::json) ELSE '[]'::json END,
+        'assignments', CASE WHEN %s THEN COALESCE((
+            SELECT json_agg(row_to_json(asg)) FROM (
+                SELECT user_id, role_name
+                FROM event_staff_assignments
+                WHERE event_id = (SELECT id FROM active_ev)
+                UNION
+                SELECT user_id, 'EVENT_MANAGER' AS role_name
+                FROM event_managers
+                WHERE event_id = (SELECT id FROM active_ev)
+                ORDER BY role_name, user_id
+            ) asg
+        ), '[]'::json) ELSE '[]'::json END
+    ) AS payload
+    """
+    row = db.fetch_one(
+        sql,
+        (
+            is_admin,
+            staff["id"],
+            staff["id"],
+            validated_req_eid,
+            validated_req_eid,
+            validated_req_eid,
+            is_admin,
+            is_super_admin,
+            is_super_admin,
+        ),
+    )
+    payload = row["payload"]
+    events = payload.get("events") or []
+    if not events:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No events are assigned to this staff account.")
+    active_event_id = payload.get("active_event_id")
+    if not active_event_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You are not assigned to this event.")
+
+    daily = payload.pop("finance_daily", []) or []
+    collectors = payload.pop("finance_collectors", []) or []
+    total_bookings = sum(int(r.get("booking_count") or 0) for r in daily)
+    total_revenue = sum(float(r.get("revenue") or 0) for r in daily)
+    online_revenue = sum(float(r.get("revenue") or 0) for r in daily if r.get("payment_method") == "ONLINE")
+    offline_revenue = sum(float(r.get("revenue") or 0) for r in daily if r.get("payment_method") == "OFFLINE_CASH")
+
+    settings_obj = payload.get("settings") or {}
+    settings_obj.setdefault("early_bird_global", {"enabled": True, "require_access_code": False})
+    settings_obj.setdefault("convenience_fee", {"enabled": True, "type": "PERCENTAGE", "value": 2.5})
+
+    return {
+        "me": staff,
+        "events": events,
+        "active_event_id": active_event_id,
+        "metrics": payload["metrics"],
+        "pricing_phases": payload["pricing_phases"],
+        "settings": settings_obj,
+        "bookings": payload["bookings"],
+        "audit_logs": payload["audit_logs"],
+        "finance": {
+            "bookings": total_bookings,
+            "revenue": round(total_revenue, 2),
+            "online_revenue": round(online_revenue, 2),
+            "offline_revenue": round(offline_revenue, 2),
+            "daily": daily,
+            "collectors": collectors,
+        },
+        "payment_reviews": payload["payment_reviews"],
+        "settlements": payload["settlements"],
+        "staff": payload["staff"],
+        "assignments": payload["assignments"],
+    }
+
+
+def get_admin_bootstrap(staff: Dict[str, Any], requested_event_id: Optional[str] = None) -> Dict[str, Any]:
+    roles = set(staff.get("roles", []))
+    is_super_admin = "SUPER_ADMIN" in roles
+    is_admin = is_super_admin or "ADMIN" in roles
+
+    if not db.use_sqlite:
+        return _get_admin_bootstrap_pg(staff, requested_event_id, is_admin, is_super_admin)
+
+    with db.read_connection() as conn:
+        if is_admin:
+            events = db.query_all(conn, "SELECT * FROM events ORDER BY start_time DESC")
+        else:
+            events = db.query_all(
+                conn,
+                """
+                SELECT DISTINCT e.*
+                FROM events e
+                WHERE EXISTS (
+                    SELECT 1 FROM event_staff_assignments a
+                    WHERE a.event_id = e.id AND a.user_id = %s AND a.role_name = 'EVENT_MANAGER'
+                ) OR EXISTS (
+                    SELECT 1 FROM event_managers m WHERE m.event_id = e.id AND m.user_id = %s
+                )
+                ORDER BY e.start_time DESC
+                """,
+                (staff["id"], staff["id"]),
+            )
+        if not events:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No events are assigned to this staff account.")
+
+        if requested_event_id:
+            active_event = next((e for e in events if e["id"] == requested_event_id), None)
+            if not active_event:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You are not assigned to this event.")
+        else:
+            active_event = next((e for e in events if e.get("slug") == "ignite-hyd-nye"), None) or events[0]
+
+        eid = active_event["id"]
+        metrics = get_dashboard_metrics(event_id=eid, conn=conn)
+        pricing_phases = db.query_all(
+            conn,
+            """
+            SELECT tpp.*, tt.code AS tier_code, tt.name AS tier_name, tt.admits_count,
+                   tc.code AS category_code, tc.name AS category_name
+            FROM tier_pricing_phases tpp
+            JOIN ticket_tiers tt ON tt.id = tpp.tier_id
+            JOIN ticket_categories tc ON tc.id = tt.category_id
+            WHERE tc.event_id = %s
+            ORDER BY tc.display_order, tt.display_order, tpp.phase_type
+            """,
+            (eid,),
+        )
+        admin_settings = get_admin_settings(conn=conn)
+        bookings = db.query_all(
+            conn,
+            """
+            SELECT b.*, t.id AS ticket_id, t.ticket_code, t.admits_total, t.admits_used, t.status AS ticket_status
+            FROM bookings b
+            LEFT JOIN tickets t ON t.booking_id = b.id
+            WHERE b.event_id = %s
+            ORDER BY b.created_at DESC
+            LIMIT 200
+            """,
+            (eid,),
+        )
+        for r in bookings:
+            r.pop("guest_token_hash", None)
+            r.pop("email_guest_token_hash", None)
+
+        audit_logs = db.query_all(
+            conn,
+            """
+            SELECT al.id, al.action, al.entity_type, al.entity_id, al.metadata,
+                   al.ip_address, al.created_at, sp.full_name AS actor_name
+            FROM audit_logs al
+            LEFT JOIN staff_profiles sp ON sp.id = al.actor_id
+            WHERE al.entity_id IN (SELECT CAST(id AS TEXT) FROM bookings WHERE event_id = %s)
+               OR al.entity_id IN (
+                   SELECT CAST(tpp.id AS TEXT) FROM tier_pricing_phases tpp
+                   JOIN ticket_tiers tt ON tt.id = tpp.tier_id
+                   JOIN ticket_categories tc ON tc.id = tt.category_id
+                   WHERE tc.event_id = %s
+               )
+               OR al.entity_id IN (
+                   SELECT CAST(p.id AS TEXT) FROM payments p
+                   JOIN bookings b ON b.id = p.booking_id
+                   WHERE b.event_id = %s
+               )
+               OR al.entity_id IN (
+                   SELECT CAST(fs.id AS TEXT) FROM finance_settlements fs WHERE fs.event_id = %s
+               )
+               OR al.entity_id = %s
+            ORDER BY al.created_at DESC
+            LIMIT 200
+            """,
+            (eid, eid, eid, eid, eid),
+        )
+        finance = get_finance_report(eid, None, None, conn=conn)
+        payment_reviews = db.query_all(
+            conn,
+            """
+            SELECT p.id AS payment_id, p.razorpay_order_id, p.razorpay_payment_id,
+                   p.amount, p.currency, p.status AS payment_status, p.updated_at,
+                   b.id AS booking_id, b.booking_ref, b.buyer_name, b.buyer_email,
+                   b.status AS booking_status, b.created_at, e.title AS event_title
+            FROM payments p
+            JOIN bookings b ON b.id = p.booking_id
+            JOIN events e ON e.id = b.event_id
+            WHERE p.status = 'PAID_REVIEW' AND b.event_id = %s
+            ORDER BY p.updated_at DESC
+            LIMIT 100
+            """,
+            (eid,),
+        )
+
+        settlements: List[Dict[str, Any]] = []
+        if is_admin:
+            settlements = db.query_all(
+                conn,
+                """
+                SELECT fs.*, sp.full_name AS creator_name, rp.full_name AS reverser_name
+                FROM finance_settlements fs
+                LEFT JOIN staff_profiles sp ON sp.id = fs.created_by
+                LEFT JOIN staff_profiles rp ON rp.id = fs.reversed_by
+                WHERE fs.event_id = %s
+                ORDER BY fs.settlement_date DESC, fs.created_at DESC
+                LIMIT 200
+                """,
+                (eid,),
+            )
+
+        staff_profiles: List[Dict[str, Any]] = []
+        staff_assignments: List[Dict[str, Any]] = []
+        if is_super_admin:
+            staff_rows = db.query_all(
+                conn,
+                """
+                SELECT sp.id, sp.email, sp.full_name, sp.phone, sp.is_active, sp.created_at,
+                       r.name AS role_name
+                FROM staff_profiles sp
+                LEFT JOIN user_roles ur ON ur.user_id = sp.id
+                LEFT JOIN roles r ON r.id = ur.role_id
+                ORDER BY sp.created_at DESC
+                """,
+            )
+            by_id: Dict[str, Dict[str, Any]] = {}
+            for row in staff_rows:
+                uid = row["id"]
+                if uid not in by_id:
+                    by_id[uid] = {
+                        "id": uid,
+                        "email": row["email"],
+                        "full_name": row["full_name"],
+                        "phone": row["phone"],
+                        "is_active": row["is_active"],
+                        "created_at": row["created_at"],
+                        "roles": [],
+                    }
+                if row.get("role_name") and row["role_name"] not in by_id[uid]["roles"]:
+                    by_id[uid]["roles"].append(row["role_name"])
+            staff_profiles = list(by_id.values())
+            staff_assignments = db.query_all(
+                conn,
+                """
+                SELECT user_id, role_name
+                FROM event_staff_assignments
+                WHERE event_id = %s
+                UNION
+                SELECT user_id, 'EVENT_MANAGER' AS role_name
+                FROM event_managers
+                WHERE event_id = %s
+                ORDER BY role_name, user_id
+                """,
+                (eid, eid),
+            )
+
+    return {
+        "me": staff,
+        "events": events,
+        "active_event_id": eid,
+        "metrics": metrics,
+        "pricing_phases": pricing_phases,
+        "settings": admin_settings,
+        "bookings": bookings,
+        "audit_logs": audit_logs,
+        "finance": finance,
+        "payment_reviews": payment_reviews,
+        "settlements": settlements,
+        "staff": staff_profiles,
+        "assignments": staff_assignments,
     }
 
 

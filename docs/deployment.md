@@ -4,7 +4,7 @@
 
 ## 1. Supabase Setup
 1. Create a Supabase project and apply `migrations/001_schema.sql` through `migrations/006_staff_operations.sql` in order.
-2. Obtain the **IPv4 Session Pooler** `DATABASE_URL` (`aws-0/1-<region>.pooler.supabase.com:5432`) for serverless compatibility.
+2. Obtain the **IPv4 Transaction Pooler** `DATABASE_URL` (`aws-0/1-<region>.pooler.supabase.com:6543`) for serverless and pooled concurrency (port `5432` session mode caps total connections at 15 on free/micro plans).
 3. Create staff users in Supabase Auth and assign their roles in `staff_profiles` / `user_roles`.
 
 ## 2. Vercel Monorepo Configuration

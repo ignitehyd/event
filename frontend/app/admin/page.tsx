@@ -1,9 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { AlertTriangle, BarChart3, Download, LifeBuoy, LogOut, QrCode, RefreshCw, Shield, Tag, Utensils, Users, Wallet } from "lucide-react";
+import { AlertTriangle, BarChart3, Download, IndianRupee, LifeBuoy, LogOut, Menu, PanelLeftClose, PanelLeftOpen, QrCode, RefreshCw, Shield, Tag, Utensils, Users, Wallet, X } from "lucide-react";
 import { StaffHeader } from "@/components/StaffHeader";
 import { supabase } from "@/lib/supabase";
 import { apiDownload, apiFetch } from "@/lib/api";
@@ -196,6 +196,22 @@ interface SupportRequestRow {
   created_at: string;
 }
 
+interface AdminBootstrapResponse {
+  me: { id: string; roles: string[] };
+  events: AdminEvent[];
+  active_event_id: string;
+  metrics: DashboardMetrics;
+  pricing_phases: PricingRow[];
+  settings: { early_bird_global?: { enabled: boolean } };
+  bookings: AdminBooking[];
+  audit_logs: AdminAuditLog[];
+  finance: FinanceReport;
+  payment_reviews: PaymentReview[];
+  settlements: SettlementRow[];
+  staff: StaffProfile[];
+  assignments: EventStaffAssignment[];
+}
+
 type PortalSection = "overview" | "bookings" | "activity" | "event" | "pricing" | "team" | "finance" | "operations" | "support";
 type OperationsReportKind = "attendees" | "gate-entries" | "food-claims";
 
@@ -208,6 +224,121 @@ function toLocalDateTime(value: string) {
 function formatDateTime(value: string) {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString("en-IN");
+}
+
+type KpiTone = "amber" | "emerald" | "rose" | "teal" | "indigo" | "orange";
+
+const KPI_TONE_STYLES: Record<KpiTone, {
+  bar: string;
+  bgEnd: string;
+  circleBg: string;
+  iconColor: string;
+  stroke: string;
+  subColor: string;
+}> = {
+  amber: {
+    bar: "#f59e0b",
+    bgEnd: "#fdecc8",
+    circleBg: "#fef0c7",
+    iconColor: "#b45309",
+    stroke: "#f59e0b",
+    subColor: "#059669",
+  },
+  emerald: {
+    bar: "#10b981",
+    bgEnd: "#d1fae5",
+    circleBg: "#dcfce7",
+    iconColor: "#047857",
+    stroke: "#10b981",
+    subColor: "#059669",
+  },
+  rose: {
+    bar: "#f43f5e",
+    bgEnd: "#ffe4e6",
+    circleBg: "#ffe4e6",
+    iconColor: "#be123c",
+    stroke: "#f43f5e",
+    subColor: "#be123c",
+  },
+  teal: {
+    bar: "#14b8a6",
+    bgEnd: "#ccfbf1",
+    circleBg: "#ccfbf1",
+    iconColor: "#0f766e",
+    stroke: "#14b8a6",
+    subColor: "#0f766e",
+  },
+  indigo: {
+    bar: "#6366f1",
+    bgEnd: "#e0e7ff",
+    circleBg: "#e0e7ff",
+    iconColor: "#4338ca",
+    stroke: "#6366f1",
+    subColor: "#4338ca",
+  },
+  orange: {
+    bar: "#f97316",
+    bgEnd: "#ffedd5",
+    circleBg: "#ffedd5",
+    iconColor: "#c2410c",
+    stroke: "#f97316",
+    subColor: "#c2410c",
+  },
+};
+
+function KpiStatCard({
+  label,
+  value,
+  subText,
+  icon: Icon,
+  tone = "amber",
+  compact = false,
+}: {
+  label: string;
+  value: string | number;
+  subText?: string;
+  icon: typeof BarChart3;
+  tone?: KpiTone;
+  compact?: boolean;
+}) {
+  const style = KPI_TONE_STYLES[tone];
+
+  return (
+    <div
+      className="relative overflow-hidden rounded-[18px] pl-[7px] shadow-[0_10px_28px_rgba(23,34,30,0.07)]"
+      style={{ backgroundColor: style.bar }}
+    >
+      <div
+        className={`relative flex items-center gap-4 overflow-hidden rounded-[14px] border border-black/5 ${
+          compact ? "px-4 py-4" : "px-5 py-5"
+        }`}
+        style={{
+          background: `linear-gradient(135deg, #ffffff 0%, #fffdf8 54%, ${style.bgEnd} 100%)`,
+        }}
+      >
+        <div
+          className={`relative z-10 flex shrink-0 items-center justify-center rounded-full ${
+            compact ? "h-11 w-11" : "h-12 w-12"
+          }`}
+          style={{ backgroundColor: style.circleBg, color: style.iconColor }}
+        >
+          <Icon aria-hidden="true" className={compact ? "h-5 w-5" : "h-6 w-6"} />
+        </div>
+
+        <div className="relative z-10 min-w-0 flex-1">
+          <div className="truncate text-xs font-semibold text-[#475569]">{label}</div>
+          <div className={`mt-0.5 truncate font-black tracking-tight tabular-nums text-[#0f172a] ${compact ? "text-xl" : "text-2xl"}`}>
+            {value}
+          </div>
+          {subText && (
+            <div className="mt-1 truncate text-[11px] font-bold" style={{ color: style.subColor }}>
+              {subText}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
 }
 
 export default function AdminDashboardPage() {
@@ -260,14 +391,86 @@ export default function AdminDashboardPage() {
   const [supportFilter, setSupportFilter] = useState<"ALL" | "OPEN" | "UNDER_PROCESS" | "RESOLVED">("ALL");
   const [supportReplyDrafts, setSupportReplyDrafts] = useState<Record<string, string>>({});
   const [supportBusyId, setSupportBusyId] = useState<string | null>(null);
+  const [sidebarWidth, setSidebarWidth] = useState(256);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const resizingRef = useRef(false);
 
-  const loadData = useCallback(async (accessToken: string, requestedEventId: string | undefined, staffRoles: string[]) => {
-    const eventList = await apiFetch<{ events: AdminEvent[] }>("/admin/events", {}, accessToken);
-    if (eventList.events.length === 0) throw new Error("No events are assigned to this staff account.");
-    setEvents(eventList.events);
-    const event = eventList.events.find((item) => item.id === requestedEventId)
-      ?? eventList.events.find((item) => item.slug === "ignite-hyd-nye")
-      ?? eventList.events[0];
+  useEffect(() => {
+    const rafId = window.requestAnimationFrame(() => {
+      try {
+        const savedWidth = Number(window.localStorage.getItem("ignite_admin_sidebar_width"));
+        if (Number.isFinite(savedWidth) && savedWidth >= 200 && savedWidth <= 380) {
+          setSidebarWidth(savedWidth);
+        }
+        if (window.localStorage.getItem("ignite_admin_sidebar_collapsed") === "1") {
+          setSidebarCollapsed(true);
+        }
+      } catch {
+        // ignore storage errors
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, []);
+
+  useEffect(() => {
+    const onPointerMove = (event: PointerEvent) => {
+      if (!resizingRef.current) return;
+      const next = Math.min(380, Math.max(200, Math.round(event.clientX)));
+      setSidebarWidth(next);
+    };
+    const onPointerUp = () => {
+      if (!resizingRef.current) return;
+      resizingRef.current = false;
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      try {
+        setSidebarWidth((current) => {
+          window.localStorage.setItem("ignite_admin_sidebar_width", String(current));
+          return current;
+        });
+      } catch {
+        // ignore storage errors
+      }
+    };
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMobileMenuOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mobileMenuOpen]);
+
+  const toggleSidebarCollapsed = () => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("ignite_admin_sidebar_collapsed", next ? "1" : "0");
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const loadData = useCallback(async (accessToken: string, requestedEventId: string | undefined, _staffRoles?: string[]) => {
+    const query = requestedEventId ? `?event_id=${encodeURIComponent(requestedEventId)}` : "";
+    const boot = await apiFetch<AdminBootstrapResponse>(`/admin/bootstrap${query}`, {}, accessToken);
+    if (boot.events.length === 0) throw new Error("No events are assigned to this staff account.");
+
+    setEvents(boot.events);
+    const event = boot.events.find((item) => item.id === boot.active_event_id) ?? boot.events[0];
+    setCurrentUserId(boot.me.id);
+    setRoles(boot.me.roles);
     setEventId(event.id);
     setEventSetupConfirmed(event.setup_confirmed);
     setEventDraft({
@@ -287,54 +490,25 @@ export default function AdminDashboardPage() {
       food_validation_enabled: event.food_validation_enabled,
       status: event.status,
     });
-    const [m, p, s] = await Promise.all([
-      apiFetch<DashboardMetrics>(`/admin/dashboard?event_id=${encodeURIComponent(event.id)}`, {}, accessToken),
-      apiFetch<{ pricing_phases: PricingRow[] }>(`/admin/pricing?event_id=${encodeURIComponent(event.id)}`, {}, accessToken),
-      apiFetch<{ early_bird_global?: { enabled: boolean } }>("/admin/settings", {}, accessToken),
-    ]);
-    setMetrics(m);
-    setPricing(p.pricing_phases);
-    setEarlyBirdGlobal(Boolean(s.early_bird_global?.enabled ?? true));
+    setMetrics(boot.metrics);
+    setPricing(boot.pricing_phases);
+    setEarlyBirdGlobal(Boolean(boot.settings?.early_bird_global?.enabled ?? true));
     const edits: Record<string, string> = {};
-    for (const row of p.pricing_phases) {
+    for (const row of boot.pricing_phases) {
       edits[row.id] = String(row.price);
     }
     setPriceEdits(edits);
-
-    const canViewSettlements = staffRoles.some((role) => ["SUPER_ADMIN", "ADMIN"].includes(role));
-    const [
-      bookingResult,
-      auditResult,
-      financeResult,
-      paymentResult,
-      settlementResult,
-    ] = await Promise.allSettled([
-      apiFetch<{ bookings: AdminBooking[] }>(`/admin/bookings?event_id=${encodeURIComponent(event.id)}`, {}, accessToken),
-      apiFetch<{ audit_logs: AdminAuditLog[] }>(`/admin/audit-logs?event_id=${encodeURIComponent(event.id)}`, {}, accessToken),
-      apiFetch<FinanceReport>(`/admin/reports/finance?event_id=${encodeURIComponent(event.id)}`, {}, accessToken),
-      apiFetch<{ payments: PaymentReview[] }>(`/admin/payments/review?event_id=${encodeURIComponent(event.id)}`, {}, accessToken),
-      canViewSettlements
-        ? apiFetch<{ settlements: SettlementRow[] }>(`/admin/finance/settlements?event_id=${encodeURIComponent(event.id)}`, {}, accessToken)
-        : Promise.resolve({ settlements: [] }),
-    ]);
-    const recordErrors: string[] = [];
-    if (bookingResult.status === "fulfilled") {
-      setBookings(bookingResult.value.bookings);
-    } else {
-      recordErrors.push(`Bookings: ${bookingResult.reason instanceof Error ? bookingResult.reason.message : "request failed"}`);
+    setBookings(boot.bookings);
+    setAuditLogs(boot.audit_logs);
+    setFinanceReport(boot.finance);
+    setPaymentReviews(boot.payment_reviews);
+    setSettlements(boot.settlements);
+    if (boot.me.roles.includes("SUPER_ADMIN")) {
+      setStaffProfiles(boot.staff);
+      setStaffRoleDrafts(Object.fromEntries(boot.staff.map((profile) => [profile.id, profile.roles])));
+      setStaffAssignments(boot.assignments);
     }
-    if (auditResult.status === "fulfilled") {
-      setAuditLogs(auditResult.value.audit_logs);
-    } else {
-      recordErrors.push(`Audit activity: ${auditResult.reason instanceof Error ? auditResult.reason.message : "request failed"}`);
-    }
-    if (financeResult.status === "fulfilled") setFinanceReport(financeResult.value);
-    else recordErrors.push(`Finance report: ${financeResult.reason instanceof Error ? financeResult.reason.message : "request failed"}`);
-    if (paymentResult.status === "fulfilled") setPaymentReviews(paymentResult.value.payments);
-    else recordErrors.push(`Payment review: ${paymentResult.reason instanceof Error ? paymentResult.reason.message : "request failed"}`);
-    if (settlementResult.status === "fulfilled") setSettlements(settlementResult.value.settlements);
-    else recordErrors.push(`Settlements: ${settlementResult.reason instanceof Error ? settlementResult.reason.message : "request failed"}`);
-    setRecordsError(recordErrors.length > 0 ? recordErrors.join(" · ") : null);
+    setRecordsError(null);
   }, []);
 
   useEffect(() => {
@@ -349,26 +523,22 @@ export default function AdminDashboardPage() {
         router.push("/auth/login");
         return;
       }
-      let staffRoles: string[] = [];
+      setToken(accessToken);
       try {
-        const me = await apiFetch<{ id: string; roles: string[] }>("/auth/me", {}, accessToken);
-        staffRoles = me.roles;
-        const landingPath = getStaffLandingPath(me.roles);
-        if (landingPath !== "/admin") {
-          router.replace(landingPath);
+        await loadData(accessToken, undefined);
+      } catch (err) {
+        try {
+          const me = await apiFetch<{ roles: string[] }>("/auth/me", {}, accessToken);
+          const landingPath = getStaffLandingPath(me.roles);
+          if (landingPath !== "/admin") {
+            router.replace(landingPath);
+            return;
+          }
+          setStatusMsg(err instanceof Error ? `Admin data failed to load: ${err.message}` : "Admin data failed to load.");
+        } catch {
+          router.push("/auth/login");
           return;
         }
-        setToken(accessToken);
-        setCurrentUserId(me.id);
-        setRoles(me.roles);
-      } catch {
-        router.push("/auth/login");
-        return;
-      }
-      try {
-        await loadData(accessToken, undefined, staffRoles);
-      } catch (err) {
-        setStatusMsg(err instanceof Error ? `Admin data failed to load: ${err.message}` : "Admin data failed to load.");
       } finally {
         setLoading(false);
       }
@@ -380,11 +550,13 @@ export default function AdminDashboardPage() {
 
   const isSuperAdmin = roles.includes("SUPER_ADMIN");
   const isAdmin = isSuperAdmin || roles.includes("ADMIN");
-  const portalTitle = isSuperAdmin
-    ? "Super Admin Control Room"
-    : roles.includes("ADMIN")
-      ? "Administrator Portal"
-      : "Event Manager Portal";
+  const portalTitle = roles.length === 0
+    ? "Staff Operations Portal"
+    : isSuperAdmin
+      ? "Super Admin Control Room"
+      : roles.includes("ADMIN")
+        ? "Administrator Portal"
+        : "Event Manager Portal";
   const portalTabs: { id: PortalSection; label: string; icon: typeof BarChart3 }[] = [
     { id: "overview", label: "Overview", icon: BarChart3 },
     { id: "bookings", label: "Bookings & reports", icon: Users },
@@ -439,31 +611,6 @@ export default function AdminDashboardPage() {
       setSupportBusyId(null);
     }
   };
-
-  useEffect(() => {
-    if (!token || !eventId || !isSuperAdmin) return;
-    let active = true;
-    Promise.all([
-      apiFetch<{ staff: StaffProfile[] }>("/admin/staff", {}, token),
-      apiFetch<{ assignments: EventStaffAssignment[] }>(`/admin/events/${eventId}/staff`, {}, token),
-    ])
-      .then(([profiles, assignmentData]) => {
-        if (active) {
-          setStaffProfiles(profiles.staff);
-          setStaffRoleDrafts(Object.fromEntries(profiles.staff.map((profile) => [profile.id, profile.roles])));
-          setStaffAssignments(assignmentData.assignments);
-        }
-      })
-      .catch((err) => {
-        if (active) {
-          setStatusMsg(err instanceof Error ? err.message : "Could not load staff assignments.");
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, [token, eventId, isSuperAdmin]);
-
   const handleCreateStaff = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!token) return;
@@ -857,92 +1004,251 @@ export default function AdminDashboardPage() {
     ].some((value) => String(value ?? "").toLocaleLowerCase().includes(normalizedRecordSearch))
   );
 
+  const fieldToolLinks = [
+    ...(roles.some((role) => ["SUPER_ADMIN", "ADMIN", "EVENT_MANAGER", "GATE_STAFF"].includes(role))
+      ? [{
+          href: "/scanner/gate",
+          label: "Gate Scanner",
+          icon: QrCode,
+          toneClass: "border-teal-500/40 bg-teal-500/10 text-teal-300 hover:bg-teal-500/20",
+        }]
+      : []),
+    ...(roles.some((role) => ["SUPER_ADMIN", "ADMIN", "OFFLINE_COLLECTOR"].includes(role))
+      ? [{
+          href: "/offline/sales",
+          label: "Offline Sales",
+          icon: Wallet,
+          toneClass: "border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20",
+        }]
+      : []),
+    ...(roles.some((role) => ["SUPER_ADMIN", "ADMIN", "FOOD_STAFF", "EVENT_MANAGER"].includes(role))
+      ? [{
+          href: "/scanner/food",
+          label: "Food Scanner",
+          icon: Utensils,
+          toneClass: "border-orange-500/40 bg-orange-500/10 text-orange-300 hover:bg-orange-500/20",
+        }]
+      : []),
+  ];
+
+  const selectSection = (id: PortalSection) => {
+    setPortalSection(id);
+    setMobileMenuOpen(false);
+    if (id === "operations") void loadOperationsReport(operationsReportKind, 0);
+  };
+
   return (
     <div className="staff-theme flex min-h-screen flex-col">
       <StaffHeader authenticated={Boolean(token)} roles={roles} />
-      <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-10 sm:px-6">
-        <div className="mb-8 flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h1 className="text-2xl font-black text-white sm:text-3xl">{portalTitle}</h1>
-            <p className="text-xs text-zinc-400">
-              Roles: <span className="font-bold text-amber-400">{roles.join(", ") || "Loading..."}</span>
-            </p>
-            <label className="mt-3 flex items-center gap-2 text-xs font-semibold text-zinc-300">
-              Active event
-              <select
-                value={eventId ?? ""}
-                onChange={(event) => void handleSelectEvent(event.target.value)}
-                disabled={loading || events.length === 0}
-                className="min-h-10 max-w-xs rounded-lg border border-zinc-700 bg-zinc-900 px-3 text-sm text-white disabled:opacity-50"
-              >
-                {events.map((event) => (
-                  <option key={event.id} value={event.id}>
-                    {event.title} · {event.status}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            {roles.some((role) => ["SUPER_ADMIN", "ADMIN", "EVENT_MANAGER", "GATE_STAFF"].includes(role)) && <Link
-              href="/scanner/gate"
-              className="inline-flex items-center gap-2 rounded-xl border border-teal-500/40 bg-teal-500/10 px-4 py-2 text-xs font-bold text-teal-300 hover:bg-teal-500/20"
-            >
-              <QrCode className="h-4 w-4" /> Gate Scanner
-            </Link>}
-            {roles.some((role) => ["SUPER_ADMIN", "ADMIN", "OFFLINE_COLLECTOR"].includes(role)) && (
-              <Link
-                href="/offline/sales"
-                className="inline-flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2 text-xs font-bold text-amber-300 hover:bg-amber-500/20"
-              >
-                <Wallet className="h-4 w-4" /> Offline Sales
-              </Link>
-            )}
-            {roles.some((role) => ["SUPER_ADMIN", "ADMIN", "FOOD_STAFF", "EVENT_MANAGER"].includes(role)) && (
-              <Link
-                href="/scanner/food"
-                className="inline-flex items-center gap-2 rounded-xl border border-orange-500/40 bg-orange-500/10 px-4 py-2 text-xs font-bold text-orange-300 hover:bg-orange-500/20"
-              >
-                <Utensils className="h-4 w-4" /> Food Scanner
-              </Link>
-            )}
-            <button
-              onClick={handleSignOut}
-              className="inline-flex items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-900 px-4 py-2 text-xs font-bold text-zinc-300 hover:bg-zinc-800"
-            >
-              <LogOut className="h-4 w-4" /> Sign Out
-            </button>
-          </div>
-        </div>
 
-        {statusMsg && (
-          <div role="status" aria-live="polite" className="mb-6 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs font-medium text-amber-200">
-            {statusMsg}
-          </div>
+      <div className="flex flex-1">
+        {mobileMenuOpen && (
+          <div
+            onClick={() => setMobileMenuOpen(false)}
+            className="fixed inset-0 z-40 bg-black/40 backdrop-blur-[1px] lg:hidden"
+            aria-hidden="true"
+          />
         )}
 
-        <nav className="mb-6 flex gap-1 overflow-x-auto border-b border-slate-200" role="tablist" aria-label="Staff portal sections">
-          {portalTabs.map(({ id, label, icon: Icon }) => (
+        <aside
+          aria-label="Staff dashboard navigation"
+          style={{ width: sidebarCollapsed ? 72 : sidebarWidth }}
+          className={`fixed inset-y-0 left-0 z-50 flex flex-col border-r border-[#ded7c9] bg-[#fbf9f4] transition-[transform,width] duration-150 lg:sticky lg:top-[83px] lg:z-20 lg:h-[calc(100vh-83px)] lg:shrink-0 lg:translate-x-0 ${
+            mobileMenuOpen ? "translate-x-0 shadow-2xl" : "-translate-x-full"
+          }`}
+        >
+          <div className={`flex items-center border-b border-[#ded7c9] px-3 py-3 ${sidebarCollapsed ? "justify-center" : "justify-between"}`}>
+            {!sidebarCollapsed && (
+              <span className="text-[10px] font-extrabold uppercase tracking-[0.16em] text-slate-500">
+                Portal Menu
+              </span>
+            )}
             <button
-              key={id}
               type="button"
-              role="tab"
-              aria-selected={portalSection === id}
-              onClick={() => {
-                setPortalSection(id);
-                if (id === "operations") void loadOperationsReport(operationsReportKind, 0);
-              }}
-              className={`inline-flex min-h-11 shrink-0 items-center gap-2 border-b-2 px-4 py-2 text-xs font-bold transition ${
-                portalSection === id
-                  ? "border-amber-600 text-slate-950"
-                  : "border-transparent text-slate-500 hover:text-slate-900"
+              onClick={toggleSidebarCollapsed}
+              title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              className="hidden h-8 w-8 items-center justify-center rounded-md border border-[#ded7c9] bg-white text-slate-700 transition hover:bg-[#eee9dd] lg:inline-flex"
+            >
+              {sidebarCollapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(false)}
+              aria-label="Close sidebar menu"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-[#ded7c9] bg-white text-slate-700 lg:hidden"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="flex-1 space-y-5 overflow-y-auto px-2.5 py-4">
+            <nav role="tablist" aria-label="Staff portal sections" className="space-y-1">
+              {!sidebarCollapsed && (
+                <p className="px-2.5 pb-1 text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500">
+                  Sections
+                </p>
+              )}
+              {portalTabs.map(({ id, label, icon: Icon }) => {
+                const active = portalSection === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    title={label}
+                    onClick={() => selectSection(id)}
+                    className={`flex min-h-10 w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left text-xs transition ${
+                      sidebarCollapsed ? "justify-center" : ""
+                    } ${
+                      active
+                        ? "bg-amber-500 font-extrabold text-zinc-950 shadow-sm"
+                        : "font-semibold text-slate-700 hover:bg-[#eee9dd] hover:text-slate-950"
+                    }`}
+                  >
+                    <Icon aria-hidden="true" className="h-4 w-4 shrink-0" />
+                    {!sidebarCollapsed && <span className="truncate">{label}</span>}
+                  </button>
+                );
+              })}
+            </nav>
+
+            {fieldToolLinks.length > 0 && (
+              <div className="border-t border-[#ded7c9] pt-4">
+                {!sidebarCollapsed && (
+                  <p className="px-2.5 pb-1.5 text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500">
+                    Field Tools
+                  </p>
+                )}
+                <div className="space-y-1.5">
+                  {fieldToolLinks.map(({ href, label, icon: Icon, toneClass }) => (
+                    <Link
+                      key={href}
+                      href={href}
+                      title={label}
+                      onClick={() => setMobileMenuOpen(false)}
+                      className={`flex min-h-10 w-full items-center gap-3 rounded-lg border px-2.5 py-2 text-xs font-bold transition ${
+                        sidebarCollapsed ? "justify-center" : ""
+                      } ${toneClass}`}
+                    >
+                      <Icon aria-hidden="true" className="h-4 w-4 shrink-0" />
+                      {!sidebarCollapsed && <span className="truncate">{label}</span>}
+                    </Link>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="border-t border-[#ded7c9] p-2.5">
+            <button
+              type="button"
+              onClick={handleSignOut}
+              title="Sign Out"
+              className={`flex min-h-10 w-full items-center gap-3 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-2 text-xs font-bold text-zinc-300 transition hover:bg-zinc-800 ${
+                sidebarCollapsed ? "justify-center" : ""
               }`}
             >
-              <Icon aria-hidden="true" className="h-4 w-4" />
-              {label}
+              <LogOut aria-hidden="true" className="h-4 w-4 shrink-0" />
+              {!sidebarCollapsed && <span>Sign Out</span>}
             </button>
-          ))}
-        </nav>
+          </div>
+
+          {!sidebarCollapsed && (
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize sidebar"
+              title="Drag to resize sidebar (double-click to reset)"
+              onPointerDown={(event) => {
+                event.preventDefault();
+                resizingRef.current = true;
+                document.body.style.cursor = "col-resize";
+                document.body.style.userSelect = "none";
+              }}
+              onDoubleClick={() => {
+                setSidebarWidth(256);
+                try {
+                  window.localStorage.setItem("ignite_admin_sidebar_width", "256");
+                } catch {
+                  // ignore storage errors
+                }
+              }}
+              className="absolute right-0 top-0 hidden h-full w-1.5 cursor-col-resize bg-transparent transition hover:bg-amber-500/40 lg:block"
+            />
+          )}
+        </aside>
+
+        <main className="min-w-0 flex-1 px-4 py-8 sm:px-6 lg:px-8">
+          <div className="mx-auto w-full max-w-6xl">
+            <div className="mb-8 flex flex-wrap items-start justify-between gap-4 border-b border-[#ded7c9] pb-6">
+              <div className="flex items-start gap-3">
+                <button
+                  type="button"
+                  onClick={() => setMobileMenuOpen(true)}
+                  aria-label="Open portal menu"
+                  className="mt-1 inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-[#ded7c9] bg-[#fbf9f4] text-slate-800 hover:bg-[#eee9dd] lg:hidden"
+                >
+                  <Menu className="h-5 w-5" />
+                </button>
+                <div>
+                  <h1 className="text-2xl font-black text-white sm:text-3xl">{portalTitle}</h1>
+                  <p className="text-xs text-zinc-400">
+                    Roles: <span className="font-bold text-amber-400">{roles.join(", ") || "Loading..."}</span>
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-2 text-xs font-semibold text-zinc-300">
+                  Active event
+                  <select
+                    value={eventId ?? ""}
+                    onChange={(event) => void handleSelectEvent(event.target.value)}
+                    disabled={loading || events.length === 0}
+                    className="min-h-10 max-w-xs rounded-lg border border-zinc-700 bg-zinc-900 px-3 text-sm text-white disabled:opacity-50"
+                  >
+                    {events.map((event) => (
+                      <option key={event.id} value={event.id}>
+                        {event.title} · {event.status}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {fieldToolLinks.map(({ href, label, icon: Icon, toneClass }) => (
+                  <Link
+                    key={href}
+                    href={href}
+                    className={`inline-flex min-h-10 items-center gap-2 rounded-lg border px-3 py-2 text-xs font-bold transition ${toneClass}`}
+                  >
+                    <Icon aria-hidden="true" className="h-4 w-4" />
+                    {label}
+                  </Link>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!token) return;
+                    setStatusMsg(null);
+                    loadData(token, eventId ?? undefined, roles).catch((err) => {
+                      setStatusMsg(err instanceof Error ? `Refresh failed: ${err.message}` : "Refresh failed.");
+                    });
+                  }}
+                  disabled={loading || !token}
+                  className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-bold text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  <RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+                  Refresh
+                </button>
+              </div>
+            </div>
+
+            {statusMsg && (
+              <div role="status" aria-live="polite" className="mb-6 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs font-medium text-amber-200">
+                {statusMsg}
+              </div>
+            )}
 
         {portalSection === "event" && isSuperAdmin && (
           <section className={`mb-6 rounded-2xl border p-4 ${eventSetupConfirmed ? "border-emerald-500/30 bg-emerald-500/10" : "border-amber-500/30 bg-amber-500/10"}`}>
@@ -1240,27 +1546,66 @@ export default function AdminDashboardPage() {
         )}
 
         {/* Metrics */}
-        {portalSection === "overview" && !loading && metrics && (
-          <div className="mb-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {[
-              { label: "Total Revenue", val: `₹${metrics.total_revenue.toLocaleString("en-IN")}`, icon: BarChart3 },
-              { label: "Paid Bookings", val: metrics.paid_bookings, icon: Shield },
-              { label: "Payments Needing Review", val: metrics.payment_review_count, icon: AlertTriangle },
-              { label: "Offline Cash", val: `₹${metrics.offline_revenue.toLocaleString("en-IN")}`, icon: Wallet },
-              { label: "Total Admits Sold", val: metrics.total_admits_sold, icon: Users },
-              { label: "Checked In at Gate", val: metrics.total_checked_in, icon: QrCode },
-              { label: "Food Claims", val: metrics.total_food_claimed, icon: Utensils },
-            ].map((card) => (
-              <div key={card.label} className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5">
-                <div className="flex items-center justify-between text-xs text-zinc-400">
-                  {card.label}
-                  <card.icon className="h-4 w-4 text-amber-400" />
-                </div>
-                <div className="mt-2 text-2xl font-black text-white">{card.val}</div>
-              </div>
-            ))}
-          </div>
-        )}
+        {portalSection === "overview" && !loading && metrics && (() => {
+          const capacity = Number(eventDraft?.total_capacity || 0);
+          const capacityPct = capacity > 0 ? Math.min(100, Math.round((metrics.total_admits_sold / capacity) * 100)) : 0;
+          const checkedInPct = metrics.total_admits_sold > 0 ? Math.round((metrics.total_checked_in / metrics.total_admits_sold) * 100) : 0;
+          const foodPct = metrics.total_admits_sold > 0 ? Math.round((metrics.total_food_claimed / metrics.total_admits_sold) * 100) : 0;
+          const onlineRevenue = Math.max(0, metrics.total_revenue - metrics.offline_revenue);
+          return (
+            <div className="mb-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              <KpiStatCard
+                label="Total Revenue"
+                value={`₹${metrics.total_revenue.toLocaleString("en-IN")}`}
+                subText={`↑ Online ₹${onlineRevenue.toLocaleString("en-IN")}`}
+                icon={IndianRupee}
+                tone="amber"
+              />
+              <KpiStatCard
+                label="Paid Bookings"
+                value={metrics.paid_bookings}
+                subText={`↑ ${metrics.total_passes} master passes`}
+                icon={Shield}
+                tone="emerald"
+              />
+              <KpiStatCard
+                label="Payments Needing Review"
+                value={metrics.payment_review_count}
+                subText={metrics.payment_review_count > 0 ? "Action required" : "✓ All clear"}
+                icon={AlertTriangle}
+                tone={metrics.payment_review_count > 0 ? "rose" : "teal"}
+              />
+              <KpiStatCard
+                label="Offline Cash"
+                value={`₹${metrics.offline_revenue.toLocaleString("en-IN")}`}
+                subText={`↑ ${metrics.offline_bookings} cash sale(s)`}
+                icon={Wallet}
+                tone="amber"
+              />
+              <KpiStatCard
+                label="Total Admits Sold"
+                value={metrics.total_admits_sold}
+                subText={capacity > 0 ? `↑ ${capacityPct}% of ${capacity} capacity` : `${metrics.total_passes} passes`}
+                icon={Users}
+                tone="indigo"
+              />
+              <KpiStatCard
+                label="Checked In at Gate"
+                value={metrics.total_checked_in}
+                subText={`↑ ${checkedInPct}% arrived`}
+                icon={QrCode}
+                tone="teal"
+              />
+              <KpiStatCard
+                label="Food Claims"
+                value={metrics.total_food_claimed}
+                subText={`↑ ${foodPct}% redeemed`}
+                icon={Utensils}
+                tone="orange"
+              />
+            </div>
+          );
+        })()}
 
         {(portalSection === "bookings" || portalSection === "activity") && (
         <section className="mb-10 rounded-3xl border border-zinc-800 bg-zinc-950 p-5 sm:p-6">
@@ -1475,18 +1820,39 @@ export default function AdminDashboardPage() {
 
         {portalSection === "finance" && (
           <section className="space-y-6">
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              {[
-                ["Paid bookings", financeReport?.bookings ?? 0],
-                ["Total revenue", `₹${Number(financeReport?.revenue ?? 0).toLocaleString("en-IN")}`],
-                ["Online payments", `₹${Number(financeReport?.online_revenue ?? 0).toLocaleString("en-IN")}`],
-                ["Offline cash", `₹${Number(financeReport?.offline_revenue ?? 0).toLocaleString("en-IN")}`],
-              ].map(([label, value]) => (
-                <div key={label} className="rounded-2xl border border-zinc-800 bg-zinc-950 p-4">
-                  <div className="text-xs text-zinc-400">{label}</div>
-                  <div className="mt-2 text-xl font-black text-white">{value}</div>
-                </div>
-              ))}
+            <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+              <KpiStatCard
+                compact
+                label="Paid bookings"
+                value={financeReport?.bookings ?? 0}
+                subText="Confirmed orders"
+                icon={Shield}
+                tone="indigo"
+              />
+              <KpiStatCard
+                compact
+                label="Total revenue"
+                value={`₹${Number(financeReport?.revenue ?? 0).toLocaleString("en-IN")}`}
+                subText="Online + Offline"
+                icon={IndianRupee}
+                tone="amber"
+              />
+              <KpiStatCard
+                compact
+                label="Online payments"
+                value={`₹${Number(financeReport?.online_revenue ?? 0).toLocaleString("en-IN")}`}
+                subText="Razorpay gateway"
+                icon={BarChart3}
+                tone="emerald"
+              />
+              <KpiStatCard
+                compact
+                label="Offline cash"
+                value={`₹${Number(financeReport?.offline_revenue ?? 0).toLocaleString("en-IN")}`}
+                subText="Box office cash"
+                icon={Wallet}
+                tone="orange"
+              />
             </div>
 
             <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5">
@@ -1797,7 +2163,6 @@ export default function AdminDashboardPage() {
           </div>
         </section>
         )}
-
         {portalSection === "support" && isAdmin && (
           <section className="rounded-2xl border border-zinc-800 bg-zinc-950 p-6">
             <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
@@ -1899,7 +2264,9 @@ export default function AdminDashboardPage() {
             )}
           </section>
         )}
-      </main>
+          </div>
+        </main>
+      </div>
     </div>
   );
 }

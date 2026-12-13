@@ -12,35 +12,61 @@ from app.services.pricing_service import (
 router = APIRouter(prefix="/events", tags=["Events"])
 
 
-def _build_event_catalog(event: dict, access_code: Optional[str] = None) -> dict:
+def _build_event_catalog(event: dict, access_code: Optional[str] = None, conn: Any = None) -> dict:
     active_filter = 1 if db.use_sqlite else True
-    setting_rows = db.fetch_all(
-        "SELECT key, value FROM system_settings WHERE key IN (%s, %s)",
-        ("early_bird_global", "convenience_fee"),
-    )
+    if conn is not None:
+        setting_rows = db.query_all(
+            conn,
+            "SELECT key, value FROM system_settings WHERE key IN (%s, %s)",
+            ("early_bird_global", "convenience_fee"),
+        )
+        catalog_rows = db.query_all(
+            conn,
+            """
+            SELECT tc.id AS cat_id, tc.code AS cat_code, tc.name AS cat_name, tc.description AS cat_desc,
+                   tc.perks AS cat_perks, tc.display_order AS cat_order,
+                   tt.id AS tier_id, tt.code AS tier_code, tt.name AS tier_name, tt.description AS tier_desc,
+                   tt.admits_count, tt.max_per_order, tt.display_order AS tier_order,
+                   tpp.id AS phase_id, tpp.phase_type, tpp.price, tpp.is_enabled AS phase_enabled,
+                   tpp.quota_limit, tpp.sold_count, tpp.starts_at, tpp.ends_at, tpp.access_code_hash
+            FROM ticket_categories tc
+            LEFT JOIN ticket_tiers tt ON tt.category_id = tc.id AND tt.is_active = %s
+            LEFT JOIN tier_pricing_phases tpp ON tpp.tier_id = tt.id
+            WHERE tc.event_id = %s AND tc.is_active = %s
+            ORDER BY tc.display_order, tt.display_order
+            """,
+            (active_filter, event["id"], active_filter),
+        )
+    else:
+        with db.read_connection() as read_conn:
+            setting_rows = db.query_all(
+                read_conn,
+                "SELECT key, value FROM system_settings WHERE key IN (%s, %s)",
+                ("early_bird_global", "convenience_fee"),
+            )
+            catalog_rows = db.query_all(
+                read_conn,
+                """
+                SELECT tc.id AS cat_id, tc.code AS cat_code, tc.name AS cat_name, tc.description AS cat_desc,
+                       tc.perks AS cat_perks, tc.display_order AS cat_order,
+                       tt.id AS tier_id, tt.code AS tier_code, tt.name AS tier_name, tt.description AS tier_desc,
+                       tt.admits_count, tt.max_per_order, tt.display_order AS tier_order,
+                       tpp.id AS phase_id, tpp.phase_type, tpp.price, tpp.is_enabled AS phase_enabled,
+                       tpp.quota_limit, tpp.sold_count, tpp.starts_at, tpp.ends_at, tpp.access_code_hash
+                FROM ticket_categories tc
+                LEFT JOIN ticket_tiers tt ON tt.category_id = tc.id AND tt.is_active = %s
+                LEFT JOIN tier_pricing_phases tpp ON tpp.tier_id = tt.id
+                WHERE tc.event_id = %s AND tc.is_active = %s
+                ORDER BY tc.display_order, tt.display_order
+                """,
+                (active_filter, event["id"], active_filter),
+            )
     settings_by_key = {}
     for row in setting_rows:
         value = row["value"]
         settings_by_key[row["key"]] = json.loads(value) if isinstance(value, str) else value
     global_eb = settings_by_key.get("early_bird_global", {"enabled": True, "require_access_code": False})
     conv_fee = settings_by_key.get("convenience_fee", {"enabled": True, "type": "PERCENTAGE", "value": 2.5})
-
-    catalog_rows = db.fetch_all(
-        """
-        SELECT tc.id AS cat_id, tc.code AS cat_code, tc.name AS cat_name, tc.description AS cat_desc,
-               tc.perks AS cat_perks, tc.display_order AS cat_order,
-               tt.id AS tier_id, tt.code AS tier_code, tt.name AS tier_name, tt.description AS tier_desc,
-               tt.admits_count, tt.max_per_order, tt.display_order AS tier_order,
-               tpp.id AS phase_id, tpp.phase_type, tpp.price, tpp.is_enabled AS phase_enabled,
-               tpp.quota_limit, tpp.sold_count, tpp.starts_at, tpp.ends_at, tpp.access_code_hash
-        FROM ticket_categories tc
-        LEFT JOIN ticket_tiers tt ON tt.category_id = tc.id AND tt.is_active = %s
-        LEFT JOIN tier_pricing_phases tpp ON tpp.tier_id = tt.id
-        WHERE tc.event_id = %s AND tc.is_active = %s
-        ORDER BY tc.display_order, tt.display_order
-        """,
-        (active_filter, event["id"], active_filter),
-    )
 
     categories_map: Dict[str, Dict[str, Any]] = {}
     tiers_map: Dict[str, Dict[str, Any]] = {}
@@ -161,9 +187,17 @@ def get_event_by_slug(slug: str, access_code: Optional[str] = Query(default=None
     if cached is not None:
         return cached
 
-    event = db.fetch_one("SELECT * FROM events WHERE slug = %s", (slug,))
-    if not event or event["status"] not in ("PUBLISHED", "LIVE", "REGISTRATION_CLOSED"):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found.")
-    catalog = _build_event_catalog(event, access_code=access_code)
+    with db.read_connection() as conn:
+        event = db.query_one(conn, "SELECT * FROM events WHERE slug = %s", (slug,))
+        if not event or event["status"] not in ("PUBLISHED", "LIVE", "REGISTRATION_CLOSED"):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found.")
+        catalog = _build_event_catalog(event, access_code=access_code, conn=conn)
     set_cached_event_catalog(slug, access_code, catalog)
     return catalog
+
+
+def warmup_flagship_event() -> None:
+    try:
+        get_event_by_slug("ignite-hyd-nye", access_code=None)
+    except Exception:
+        pass

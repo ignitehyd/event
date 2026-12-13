@@ -12,6 +12,7 @@ from fastapi import HTTPException, status
 from app.config import settings
 from app.db import db
 from app.services.email_service import queue_and_send_ticket_email
+from app.services.otp_service import assert_email_verified_token
 from app.services.ticket_service import issue_master_ticket_for_booking
 from app.utils.security import now_iso, sha256_hex
 
@@ -608,3 +609,382 @@ def _audit_payment_reconciliation(actor_id: str, payment_id: str, metadata: Dict
         """,
         (str(uuid.uuid4()), actor_id, payment_id, json.dumps(metadata)),
     )
+
+
+def _find_captured_gateway_payment(
+    client: razorpay.Client,
+    payment: Dict[str, Any],
+) -> tuple[Any, bool]:
+    """
+    Queries Razorpay for a captured payment matching the local order, amount, and currency.
+    Returns (captured_entity_or_none, has_authorized_pending).
+    """
+    order_id = payment.get("razorpay_order_id")
+    expected_amount = int(round(float(payment["amount"]) * 100))
+    expected_currency = str(payment.get("currency", "INR")).upper()
+
+    candidates = []
+    if payment.get("razorpay_payment_id"):
+        fetched = client.payment.fetch(payment["razorpay_payment_id"])
+        if isinstance(fetched, dict):
+            candidates.append(fetched)
+    if not candidates and order_id:
+        resp = client.order.payments(order_id)
+        if isinstance(resp, dict) and isinstance(resp.get("items"), list):
+            candidates.extend(item for item in resp["items"] if isinstance(item, dict))
+
+    has_authorized = False
+    for item in candidates:
+        gw_status = str(item.get("status", "")).lower()
+        if gw_status == "authorized":
+            has_authorized = True
+            continue
+        if gw_status != "captured":
+            continue
+        try:
+            gw_amount = int(item.get("amount"))
+        except (TypeError, ValueError):
+            continue
+        gw_currency = str(item.get("currency", "")).upper()
+        if (
+            item.get("order_id") == order_id
+            and gw_amount == expected_amount
+            and gw_currency == expected_currency
+            and item.get("id")
+        ):
+            return item, has_authorized
+    return None, has_authorized
+
+
+def _fulfill_recovered_payment_row(
+    payment_id: str,
+    gateway_payment_id: str,
+    gateway_amount: int,
+    email: str,
+) -> tuple[bool, bool]:
+    """
+    Atomically promotes a recovered Razorpay payment + booking to PAID if capacity permits.
+    Returns (fulfilled, capacity_exceeded).
+    """
+    payment_query = """
+        SELECT p.*, b.status AS booking_status, b.event_id, e.total_capacity
+        FROM payments p
+        JOIN bookings b ON b.id = p.booking_id
+        JOIN events e ON e.id = b.event_id
+        WHERE p.id = %s
+    """
+    with db.connection() as conn:
+        if db.use_sqlite:
+            conn.execute("BEGIN IMMEDIATE")
+        cur = conn.cursor()
+
+        def load_payment():
+            cur.execute(db._adapt_sql(payment_query), (payment_id,))
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+        payment = load_payment()
+        if not payment:
+            return False, False
+        if not db.use_sqlite:
+            cur.execute(db._adapt_sql("SELECT id FROM events WHERE id = %s FOR UPDATE"), (payment["event_id"],))
+            cur.fetchone()
+            payment = load_payment()
+            if not payment:
+                return False, False
+
+        if payment["booking_status"] in ("PAID", "OFFLINE_PAID"):
+            return True, False
+        if payment["booking_status"] not in ("PENDING_PAYMENT", "CANCELLED", "PAYMENT_REVIEW"):
+            return False, False
+
+        cutoff = datetime.now(timezone.utc) - timedelta(minutes=BOOKING_RESERVATION_MINUTES)
+        cur.execute(
+            db._adapt_sql(
+                """
+                SELECT COALESCE(SUM(tt.admits_count * bi.quantity), 0) AS reserved_admits
+                FROM bookings b
+                JOIN booking_items bi ON bi.booking_id = b.id
+                JOIN ticket_tiers tt ON tt.id = bi.tier_id
+                WHERE b.event_id = %s AND b.id <> %s
+                  AND (
+                    b.status IN ('PAID', 'OFFLINE_PAID', 'PAYMENT_REVIEW')
+                    OR (b.status = 'PENDING_PAYMENT' AND b.created_at >= %s)
+                  )
+                """
+            ),
+            (payment["event_id"], payment["booking_id"], cutoff.isoformat()),
+        )
+        reserved_admits = int(cur.fetchone()["reserved_admits"])
+        cur.execute(
+            db._adapt_sql(
+                """
+                SELECT COALESCE(SUM(tt.admits_count * bi.quantity), 0) AS booking_admits
+                FROM booking_items bi
+                JOIN ticket_tiers tt ON tt.id = bi.tier_id
+                WHERE bi.booking_id = %s
+                """
+            ),
+            (payment["booking_id"],),
+        )
+        booking_admits = int(cur.fetchone()["booking_admits"])
+        if reserved_admits + booking_admits > int(payment["total_capacity"]):
+            cur.execute(
+                db._adapt_sql(
+                    """
+                    UPDATE payments SET razorpay_payment_id = %s, status = 'PAID_REVIEW', updated_at = %s
+                    WHERE id = %s
+                    """
+                ),
+                (gateway_payment_id, now_iso(), payment_id),
+            )
+            cur.execute(
+                db._adapt_sql(
+                    "UPDATE bookings SET status = 'PAYMENT_REVIEW', updated_at = %s WHERE id = %s"
+                ),
+                (now_iso(), payment["booking_id"]),
+            )
+            cur.execute(
+                db._adapt_sql(
+                    """
+                    INSERT INTO audit_logs (id, action, entity_type, entity_id, metadata)
+                    VALUES (%s, 'SELF_SERVICE_RECOVERY_CAPACITY_EXCEEDED', 'BOOKING', %s, %s)
+                    """
+                ),
+                (
+                    str(uuid.uuid4()),
+                    payment["booking_id"],
+                    json.dumps({"payment_id": gateway_payment_id, "email": email, "amount": gateway_amount}),
+                ),
+            )
+            return False, True
+
+        cur.execute(
+            db._adapt_sql(
+                """
+                UPDATE payments
+                SET razorpay_payment_id = %s, status = 'PAID', updated_at = %s
+                WHERE id = %s
+                """
+            ),
+            (gateway_payment_id, now_iso(), payment_id),
+        )
+        cur.execute(
+            db._adapt_sql(
+                "UPDATE bookings SET status = 'PAID', updated_at = %s WHERE id = %s"
+            ),
+            (now_iso(), payment["booking_id"]),
+        )
+        cur.execute(
+            db._adapt_sql(
+                """
+                INSERT INTO audit_logs (id, action, entity_type, entity_id, metadata)
+                VALUES (%s, 'PAYMENT_SELF_SERVICE_RECOVERED', 'BOOKING', %s, %s)
+                """
+            ),
+            (
+                str(uuid.uuid4()),
+                payment["booking_id"],
+                json.dumps(
+                    {
+                        "payment_row_id": payment_id,
+                        "razorpay_payment_id": gateway_payment_id,
+                        "amount": gateway_amount,
+                        "email": email,
+                    }
+                ),
+            ),
+        )
+        return True, False
+
+
+def verify_payment_and_recover_tickets(
+    email: str,
+    email_verification_token: str,
+    origin_url: str,
+) -> Dict[str, Any]:
+    """
+    Guest self-service recovery: requires OTP-verified email ownership, then verifies any
+    captured Razorpay payments for that email's bookings, issues missing tickets, emails
+    confirmation links, and returns ticket credentials for immediate download.
+    """
+    assert_email_verified_token(
+        email=email,
+        raw_token=email_verification_token,
+        purpose="PAYMENT_RECOVERY",
+        max_age_minutes=30,
+    )
+    normalized_email = email.strip().lower()
+
+    bookings = db.fetch_all(
+        """
+        SELECT b.*, e.title AS event_title, e.venue AS event_venue, e.start_time AS event_start_time
+        FROM bookings b
+        JOIN events e ON e.id = b.event_id
+        WHERE LOWER(b.buyer_email) = %s
+        ORDER BY b.created_at DESC
+        LIMIT 10
+        """,
+        (normalized_email,),
+    )
+    if not bookings:
+        return {
+            "status": "NOT_FOUND",
+            "email": normalized_email,
+            "message": "No booking record was found for this email address. Please check if you used another email during checkout.",
+            "tickets": [],
+        }
+
+    tickets_out = []
+    review_bookings = []
+    pending_bookings = []
+    authorized_pending = False
+    gateway_client = None
+    gateway_error = False
+
+    def _issue_and_dispatch(booking_row: Dict[str, Any], newly_issued: bool) -> Dict[str, Any]:
+        ticket = issue_master_ticket_for_booking(booking_row["id"])
+        guest_token = secrets.token_urlsafe(32)
+        db.execute(
+            "UPDATE bookings SET email_guest_token_hash = %s WHERE id = %s",
+            (sha256_hex(guest_token), booking_row["id"]),
+        )
+        booking_payload = {**booking_row, "raw_guest_token": guest_token}
+        queue_and_send_ticket_email(booking_payload, ticket, origin_url)
+        return {
+            "ticket_id": ticket["id"],
+            "ticket_code": ticket["ticket_code"],
+            "guest_token": guest_token,
+            "booking_id": booking_row["id"],
+            "booking_ref": booking_row["booking_ref"],
+            "buyer_name": booking_row["buyer_name"],
+            "event_title": booking_row["event_title"],
+            "admits_total": int(ticket["admits_total"]),
+            "admits_used": int(ticket["admits_used"]),
+            "status": ticket["status"],
+            "total_amount": float(booking_row["total_amount"]),
+            "newly_issued": newly_issued,
+        }
+
+    for booking in bookings:
+        if booking["status"] in ("PAID", "OFFLINE_PAID"):
+            had_ticket = db.fetch_one("SELECT id FROM tickets WHERE booking_id = %s", (booking["id"],))
+            tickets_out.append(_issue_and_dispatch(booking, newly_issued=not bool(had_ticket)))
+            continue
+
+        if booking["status"] not in ("PENDING_PAYMENT", "CANCELLED", "PAYMENT_REVIEW"):
+            continue
+
+        payments = db.fetch_all(
+            """
+            SELECT * FROM payments
+            WHERE booking_id = %s AND gateway = 'RAZORPAY' AND razorpay_order_id IS NOT NULL
+            ORDER BY created_at DESC
+            """,
+            (booking["id"],),
+        )
+        if not payments:
+            if booking["status"] == "PAYMENT_REVIEW":
+                review_bookings.append(booking["booking_ref"])
+            continue
+
+        recovered = False
+        cap_exceeded = False
+        for payment in payments:
+            if payment["status"] == "PAID" and payment.get("razorpay_payment_id"):
+                fulfilled, cap_exceeded = _fulfill_recovered_payment_row(
+                    payment["id"],
+                    payment["razorpay_payment_id"],
+                    int(round(float(payment["amount"]) * 100)),
+                    normalized_email,
+                )
+                if fulfilled:
+                    recovered = True
+                    break
+                if cap_exceeded:
+                    break
+                continue
+
+            try:
+                if gateway_client is None:
+                    gateway_client = _get_razorpay_client()
+                captured, is_auth = _find_captured_gateway_payment(gateway_client, payment)
+                if is_auth:
+                    authorized_pending = True
+                if captured:
+                    fulfilled, cap_exceeded = _fulfill_recovered_payment_row(
+                        payment["id"],
+                        str(captured["id"]),
+                        int(captured["amount"]),
+                        normalized_email,
+                    )
+                    if fulfilled:
+                        recovered = True
+                        break
+                    if cap_exceeded:
+                        break
+            except HTTPException:
+                gateway_error = True
+                break
+            except Exception:
+                logger.exception("Razorpay self-service recovery lookup failed for booking %s", booking["id"])
+                gateway_error = True
+                break
+
+        if recovered:
+            tickets_out.append(_issue_and_dispatch(booking, newly_issued=True))
+        elif cap_exceeded or booking["status"] == "PAYMENT_REVIEW":
+            review_bookings.append(booking["booking_ref"])
+        elif booking["status"] == "PENDING_PAYMENT" or payments:
+            pending_bookings.append(booking["booking_ref"])
+
+    if tickets_out:
+        newly_count = sum(1 for item in tickets_out if item["newly_issued"])
+        message = (
+            "Payment confirmed with Razorpay! Your ticket pass has been issued, emailed to your inbox, and unlocked below for immediate download."
+            if newly_count > 0
+            else "Your confirmed ticket pass is ready below and a fresh copy has been sent to your email."
+        )
+        return {
+            "status": "SUCCESS",
+            "email": normalized_email,
+            "message": message,
+            "tickets": tickets_out,
+        }
+
+    if review_bookings:
+        return {
+            "status": "REVIEW",
+            "email": normalized_email,
+            "message": (
+                f"Your payment for booking {', '.join(review_bookings)} was captured after the 15-minute hold expired and the remaining capacity filled up. "
+                "Our team has flagged your payment for priority review/refund — please contact event support with your booking reference."
+            ),
+            "tickets": [],
+        }
+
+    if gateway_error and not tickets_out:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not reach Razorpay right now to verify your payment. Please try again in a moment.",
+        )
+
+    if pending_bookings:
+        note = (
+            "Your payment appears authorized at the bank and is awaiting final capture from Razorpay."
+            if authorized_pending
+            else "No captured payment was found yet with Razorpay for your booking."
+        )
+        return {
+            "status": "PENDING",
+            "email": normalized_email,
+            "message": f"{note} If money was debited from your UPI app or bank, please wait 1-2 minutes and click check again.",
+            "tickets": [],
+        }
+
+    return {
+        "status": "NOT_FOUND",
+        "email": normalized_email,
+        "message": "No completed payment or active booking order was found for this email address.",
+        "tickets": [],
+    }

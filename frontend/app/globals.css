@@ -1011,26 +1011,26 @@ body {
   background-image: linear-gradient(90deg, #d3a52b, #e4bd51);
 }
 
-.staff-theme .bg-emerald-500 {
-  background-color: #245d4e;
+.staff-theme .bg-emerald-500,
+.staff-theme .bg-teal-500 {
+  background-color: var(--forest);
+}
+
+.staff-theme .bg-amber-400,
+.staff-theme .bg-amber-500,
+.staff-theme .bg-orange-400 {
+  background-color: var(--saffron);
 }
 
 .staff-theme .bg-red-500 {
   background-color: #a94635;
 }
 
-.staff-theme .text-zinc-950.bg-amber-500,
-.staff-theme .text-zinc-950.bg-emerald-500,
-.staff-theme .text-zinc-950.bg-teal-500,
-.staff-theme .text-zinc-950.bg-orange-400 {
+.staff-theme .bg-emerald-500.text-zinc-950,
+.staff-theme .bg-emerald-500.text-zinc-950 *,
+.staff-theme .bg-teal-500.text-zinc-950,
+.staff-theme .bg-teal-500.text-zinc-950 * {
   color: #fffdf5;
-}
-
-.staff-theme .text-zinc-950.bg-amber-500,
-.staff-theme .text-zinc-950.bg-emerald-500,
-.staff-theme .text-zinc-950.bg-teal-500,
-.staff-theme .text-zinc-950.bg-orange-400 {
-  background-color: var(--ink);
 }
 
 .staff-theme .bg-zinc-950 .text-white,
@@ -1052,9 +1052,23 @@ body {
 }
 
 .staff-theme .bg-amber-500.text-zinc-950,
+.staff-theme .bg-amber-500.text-zinc-950 *,
 .staff-theme .bg-amber-400.text-zinc-950,
-.staff-theme .bg-orange-400.text-zinc-950 {
+.staff-theme .bg-amber-400.text-zinc-950 *,
+.staff-theme .bg-orange-400.text-zinc-950,
+.staff-theme .bg-orange-400.text-zinc-950 * {
   color: var(--ink);
+}
+
+.staff-theme .bg-amber-500:hover,
+.staff-theme .bg-amber-400:hover,
+.staff-theme .bg-orange-400:hover {
+  background-color: #c29520;
+}
+
+.staff-theme .bg-emerald-500:hover,
+.staff-theme .bg-teal-500:hover {
+  background-color: #1b493e;
 }
 
 .staff-theme .bg-red-500\/10,

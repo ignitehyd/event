@@ -1,15 +1,41 @@
 from functools import lru_cache
-from typing import Any, Dict, List, Optional
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
 import jwt
 from fastapi import Depends, Header, HTTPException, Request, status
 
 from app.config import settings
 from app.db import db
 
+_AUTH_CACHE_TTL_SECONDS = 30.0
+_STAFF_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_EVENT_SCOPE_CACHE: Dict[Tuple[str, str, str], Tuple[float, bool]] = {}
+_AUTH_CACHE_LOCK = threading.Lock()
+
+
+def invalidate_staff_cache(user_id: Optional[str] = None) -> None:
+    with _AUTH_CACHE_LOCK:
+        if user_id:
+            _STAFF_CACHE.pop(user_id, None)
+        else:
+            _STAFF_CACHE.clear()
+
+
+def invalidate_event_scope_cache() -> None:
+    with _AUTH_CACHE_LOCK:
+        _EVENT_SCOPE_CACHE.clear()
+
 
 @lru_cache(maxsize=8)
 def _get_jwks_client(jwks_url: str) -> jwt.PyJWKClient:
-    return jwt.PyJWKClient(jwks_url, timeout=10)
+    return jwt.PyJWKClient(jwks_url, cache_jwk_set=True, lifespan=3600, timeout=10)
+
+
+def warmup_jwks() -> None:
+    jwks_url = settings.SUPABASE_JWKS_URL or (f"{settings.SUPABASE_URL}/auth/v1/.well-known/jwks.json" if settings.SUPABASE_URL else "")
+    if jwks_url and "your-project" not in jwks_url:
+        _get_jwks_client(jwks_url).get_jwk_set()
 
 
 def _decode_supabase_jwt(token: str) -> Dict[str, Any]:
@@ -82,6 +108,12 @@ def get_current_staff(
     if not user_id:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token missing subject.")
 
+    now = time.monotonic()
+    with _AUTH_CACHE_LOCK:
+        cached = _STAFF_CACHE.get(user_id)
+        if cached and cached[0] > now:
+            return cached[1]
+
     rows = db.fetch_all(
         """
         SELECT sp.id, sp.email, sp.full_name, sp.is_active, r.name AS role_name
@@ -97,12 +129,15 @@ def get_current_staff(
 
     profile = rows[0]
     roles = list(dict.fromkeys(r["role_name"] for r in rows if r.get("role_name")))
-    return {
+    staff_data = {
         "id": profile["id"],
         "email": profile["email"],
         "full_name": profile["full_name"],
         "roles": roles,
     }
+    with _AUTH_CACHE_LOCK:
+        _STAFF_CACHE[user_id] = (time.monotonic() + _AUTH_CACHE_TTL_SECONDS, staff_data)
+    return staff_data
 
 
 def require_roles(*allowed_roles: str):
@@ -119,17 +154,28 @@ def require_event_assignment(staff: Dict[str, Any], event_id: str, role_name: st
     if roles.intersection({"SUPER_ADMIN", "ADMIN"}):
         return
 
+    cache_key = (staff["id"], event_id, role_name)
+    now = time.monotonic()
+    with _AUTH_CACHE_LOCK:
+        cached = _EVENT_SCOPE_CACHE.get(cache_key)
+        if cached and cached[0] > now:
+            if cached[1]:
+                return
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You are not assigned to this event.")
+
     assigned = db.fetch_one(
         """
-        SELECT id FROM event_staff_assignments
+        SELECT 1 AS ok FROM event_staff_assignments
         WHERE event_id = %s AND user_id = %s AND role_name = %s
+        UNION ALL
+        SELECT 1 AS ok FROM event_managers
+        WHERE %s = 'EVENT_MANAGER' AND event_id = %s AND user_id = %s
+        LIMIT 1
         """,
-        (event_id, staff["id"], role_name),
+        (event_id, staff["id"], role_name, role_name, event_id, staff["id"]),
     )
-    if not assigned and role_name == "EVENT_MANAGER":
-        assigned = db.fetch_one(
-            "SELECT id FROM event_managers WHERE event_id = %s AND user_id = %s",
-            (event_id, staff["id"]),
-        )
-    if not assigned:
+    is_assigned = bool(assigned)
+    with _AUTH_CACHE_LOCK:
+        _EVENT_SCOPE_CACHE[cache_key] = (time.monotonic() + _AUTH_CACHE_TTL_SECONDS, is_assigned)
+    if not is_assigned:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You are not assigned to this event.")

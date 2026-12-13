@@ -42,22 +42,41 @@ def _send_smtp(recipient: str, subject: str, html_body: str) -> Optional[str]:
     return None
 
 
-def send_otp_email(recipient: str, otp_code: str) -> None:
-    subject = f"{otp_code} is your IGNITE.HYD verification code"
+def _send_otp_email_with_copy(recipient: str, subject: str, intro: str, helper: str, otp_code: str) -> None:
     html = f"""
     <div style="font-family:Inter,Arial,sans-serif;background:#09090b;color:#f4f4f5;padding:32px;border-radius:16px;max-width:520px;margin:auto;border:1px solid #27272a;">
       <h2 style="margin:0 0 8px;color:#ffffff;letter-spacing:2px;">IGNITE.HYD</h2>
       <p style="margin:0 0 24px;color:#a1a1aa;font-size:12px;letter-spacing:1px;">ENHANCE THE EXTRAORDINARY .</p>
-      <p style="font-size:15px;line-height:1.6;">Use this 6-digit verification code to confirm your email before completing your New Year's Eve ticket payment:</p>
+      <p style="font-size:15px;line-height:1.6;">{escape(intro)}</p>
       <div style="background:#18181b;border:1px solid #f59e0b;border-radius:12px;padding:20px;text-align:center;margin:24px 0;">
         <span style="font-size:34px;font-weight:800;letter-spacing:10px;color:#fbbf24;">{otp_code}</span>
       </div>
-      <p style="font-size:13px;color:#a1a1aa;">This code expires in 10 minutes. If you made a typo in your email, you can edit your email address on the checkout screen.</p>
+      <p style="font-size:13px;color:#a1a1aa;">{escape(helper)}</p>
       <hr style="border:none;border-top:1px solid #27272a;margin:24px 0;" />
       <p style="font-size:11px;color:#71717a;margin:0;">Tech Partner &amp; Powered by <strong style="color:#2dd4bf;">Rudvay Tech</strong> — Powering Intelligent Security</p>
     </div>
     """
     _send_smtp(recipient, subject, html)
+
+
+def send_otp_email(recipient: str, otp_code: str) -> None:
+    _send_otp_email_with_copy(
+        recipient=recipient,
+        subject=f"{otp_code} is your IGNITE.HYD verification code",
+        intro="Use this 6-digit verification code to confirm your email before completing your New Year's Eve ticket payment:",
+        helper="This code expires in 10 minutes. If you made a typo in your email, you can edit your email address on the checkout screen.",
+        otp_code=otp_code,
+    )
+
+
+def send_recovery_otp_email(recipient: str, otp_code: str) -> None:
+    _send_otp_email_with_copy(
+        recipient=recipient,
+        subject=f"{otp_code} is your IGNITE.HYD ticket recovery code",
+        intro="Use this 6-digit verification code to verify your booking email, check your payment status, and download your IGNITE.HYD pass:",
+        helper="This code expires in 10 minutes. If you did not request payment verification, you can safely ignore this email.",
+        otp_code=otp_code,
+    )
 
 
 def queue_and_send_ticket_email(booking: Dict[str, Any], ticket: Dict[str, Any], origin_url: str) -> str:

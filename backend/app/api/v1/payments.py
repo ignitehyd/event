@@ -2,8 +2,13 @@ from fastapi import APIRouter, Header, Request
 from urllib.parse import urlsplit
 
 from app.config import settings
-from app.schemas.payments import CreateOrderRequest, VerifyPaymentRequest
-from app.services.payment_service import create_razorpay_order, handle_razorpay_webhook, verify_razorpay_payment
+from app.schemas.payments import CreateOrderRequest, RecoverTicketByEmailRequest, VerifyPaymentRequest
+from app.services.payment_service import (
+    create_razorpay_order,
+    handle_razorpay_webhook,
+    verify_payment_and_recover_tickets,
+    verify_razorpay_payment,
+)
 
 router = APIRouter(tags=["Payments"])
 
@@ -34,6 +39,15 @@ def verify_payment(req: VerifyPaymentRequest, request: Request):
         razorpay_order_id=req.razorpay_order_id,
         razorpay_payment_id=req.razorpay_payment_id,
         razorpay_signature=req.razorpay_signature,
+        origin_url=_origin_from_request(request),
+    )
+
+
+@router.post("/payments/recover-by-email")
+def recover_by_email(req: RecoverTicketByEmailRequest, request: Request):
+    return verify_payment_and_recover_tickets(
+        email=req.email,
+        email_verification_token=req.email_verification_token,
         origin_url=_origin_from_request(request),
     )
 

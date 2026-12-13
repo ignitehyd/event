@@ -4,7 +4,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from app.config import settings
 from app.db import db
-from app.middleware.auth import require_roles
+from app.middleware.auth import require_event_assignment, require_roles
 from app.schemas.admin import (
     AssignEventManagersRequest,
     AssignEventStaffRequest,
@@ -27,6 +27,7 @@ from app.services.admin_service import (
     create_staff_account,
     export_bookings_csv,
     export_food_checkins_csv,
+    get_admin_bootstrap,
     get_admin_settings,
     get_finance_report,
     get_dashboard_metrics,
@@ -58,20 +59,15 @@ def _assert_event_scope(staff: dict, event_id: Optional[str]) -> None:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="An assigned event_id is required for event managers.",
         )
-    assignment = db.fetch_one(
-        """
-        SELECT id FROM event_staff_assignments
-        WHERE event_id = %s AND user_id = %s AND role_name = 'EVENT_MANAGER'
-        """,
-        (event_id, staff["id"]),
-    )
-    if not assignment:
-        assignment = db.fetch_one(
-            "SELECT id FROM event_managers WHERE event_id = %s AND user_id = %s",
-            (event_id, staff["id"]),
-        )
-    if not assignment:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You are not assigned to this event.")
+    require_event_assignment(staff, event_id, "EVENT_MANAGER")
+
+
+@router.get("/bootstrap")
+def admin_bootstrap(
+    event_id: Optional[str] = Query(default=None),
+    staff: dict = Depends(require_roles("EVENT_MANAGER", "ADMIN")),
+):
+    return get_admin_bootstrap(staff, requested_event_id=event_id)
 
 
 @router.get("/dashboard")
@@ -400,20 +396,20 @@ def audit_logs(
     params: tuple = ()
     if event_id:
         event_filter = """
-            WHERE al.entity_id IN (SELECT id FROM bookings WHERE event_id = %s)
+            WHERE al.entity_id IN (SELECT CAST(id AS TEXT) FROM bookings WHERE event_id = %s)
                OR al.entity_id IN (
-                   SELECT tpp.id FROM tier_pricing_phases tpp
+                   SELECT CAST(tpp.id AS TEXT) FROM tier_pricing_phases tpp
                    JOIN ticket_tiers tt ON tt.id = tpp.tier_id
                    JOIN ticket_categories tc ON tc.id = tt.category_id
                    WHERE tc.event_id = %s
                )
                OR al.entity_id IN (
-                   SELECT p.id FROM payments p
+                   SELECT CAST(p.id AS TEXT) FROM payments p
                    JOIN bookings b ON b.id = p.booking_id
                    WHERE b.event_id = %s
                )
                OR al.entity_id IN (
-                   SELECT fs.id FROM finance_settlements fs WHERE fs.event_id = %s
+                   SELECT CAST(fs.id AS TEXT) FROM finance_settlements fs WHERE fs.event_id = %s
                )
                OR al.entity_id = %s
         """

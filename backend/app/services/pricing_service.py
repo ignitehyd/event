@@ -8,13 +8,14 @@ from fastapi import HTTPException, status
 from app.db import db
 from app.utils.security import sha256_hex
 
-_CATALOG_CACHE_TTL_SECONDS = 5.0
+_CATALOG_CACHE_TTL_SECONDS = 30.0
 _CATALOG_CACHE: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
 _CATALOG_CACHE_LOCK = threading.Lock()
 
 
 def get_cached_event_catalog(slug: str, access_code: Optional[str]) -> Optional[Dict[str, Any]]:
-    cache_key = (slug, (access_code or "").strip())
+    code = access_code.strip() if isinstance(access_code, str) else ""
+    cache_key = (slug, code)
     now = time.monotonic()
     with _CATALOG_CACHE_LOCK:
         cached = _CATALOG_CACHE.get(cache_key)
@@ -24,7 +25,8 @@ def get_cached_event_catalog(slug: str, access_code: Optional[str]) -> Optional[
 
 
 def set_cached_event_catalog(slug: str, access_code: Optional[str], catalog: Dict[str, Any]) -> None:
-    cache_key = (slug, (access_code or "").strip())
+    code = access_code.strip() if isinstance(access_code, str) else ""
+    cache_key = (slug, code)
     with _CATALOG_CACHE_LOCK:
         _CATALOG_CACHE[cache_key] = (time.monotonic() + _CATALOG_CACHE_TTL_SECONDS, catalog)
 

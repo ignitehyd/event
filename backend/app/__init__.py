@@ -4,19 +4,39 @@ try:
 except Exception:
     pass
 
+from contextlib import asynccontextmanager
+import threading
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
+from app.db import db
+from app.middleware.auth import warmup_jwks
 from app.api.v1 import admin, auth, bookings, events, offline, otp, payments, support, tickets, validation
 
 
+def _background_warmup() -> None:
+    for fn in (db.warmup_pool, warmup_jwks, events.warmup_flagship_event):
+        try:
+            fn()
+        except Exception:
+            pass
+
+
 def create_app(testing: bool = False) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if not testing:
+            threading.Thread(target=_background_warmup, daemon=True).start()
+        yield
+
     app = FastAPI(
         title="IGNITE.HYD API",
         version="1.0.0",
         docs_url="/api/v1/docs" if settings.DEBUG else None,
         openapi_url="/api/v1/openapi.json" if settings.DEBUG else None,
+        lifespan=lifespan,
     )
     app.state.testing = testing
 
