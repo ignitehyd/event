@@ -977,3 +977,51 @@ def test_gate_validation_disabled_and_admin_settings_and_booking_window(client: 
     )
     db.execute("UPDATE events SET booking_close_at = '2026-12-31T23:30:00+05:30' WHERE id = %s", (EVENT_ID,))
     assert closed_res.status_code == 409
+
+
+def test_support_request_and_admin_resolution_email(client: TestClient, monkeypatch):
+    from app.services import support_service
+
+    sent_emails = []
+    monkeypatch.setattr(support_service, "send_support_status_email", lambda **kw: sent_emails.append(kw))
+
+    sub = client.post(
+        "/api/v1/support",
+        json={
+            "requester_name": "Riya Sharma",
+            "requester_email": "riya@example.com",
+            "requester_phone": "9876543210",
+            "booking_ref": "IGN-123456",
+            "category": "TICKET_PASS",
+            "subject": "Need pass link resent",
+            "description": "I completed payment and need my Master QR pass link resent.",
+        },
+    )
+    assert sub.status_code == 200
+    req_id = sub.json()["id"]
+    assert sub.json()["ticket_number"].startswith("SUP-")
+    assert len(sent_emails) == 1
+
+    admin_headers = {"X-Test-User-Roles": "ADMIN", "X-Test-User-Id": assign_test_staff("ADMIN")}
+    listed = client.get("/api/v1/admin/support", headers=admin_headers)
+    assert listed.status_code == 200
+    assert any(r["id"] == req_id for r in listed.json()["requests"])
+
+    in_prog = client.patch(
+        f"/api/v1/admin/support/{req_id}",
+        headers=admin_headers,
+        json={"status": "UNDER_PROCESS", "admin_response": "Checking Razorpay ledger.", "send_email": True},
+    )
+    assert in_prog.status_code == 200
+    assert in_prog.json()["status"] == "UNDER_PROCESS"
+    assert in_prog.json()["email_sent"] is True
+
+    resolved = client.patch(
+        f"/api/v1/admin/support/{req_id}",
+        headers=admin_headers,
+        json={"status": "RESOLVED", "admin_response": "Ticket pass resent to your email.", "send_email": True},
+    )
+    assert resolved.status_code == 200
+    assert resolved.json()["status"] == "RESOLVED"
+    assert len(sent_emails) == 3
+

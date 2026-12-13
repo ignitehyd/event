@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { AlertTriangle, BarChart3, Download, LogOut, QrCode, RefreshCw, Shield, Tag, Utensils, Users, Wallet } from "lucide-react";
+import { AlertTriangle, BarChart3, Download, LifeBuoy, LogOut, QrCode, RefreshCw, Shield, Tag, Utensils, Users, Wallet } from "lucide-react";
 import { StaffHeader } from "@/components/StaffHeader";
 import { supabase } from "@/lib/supabase";
 import { apiDownload, apiFetch } from "@/lib/api";
@@ -181,7 +181,22 @@ interface OperationsReportResponse {
   total: number;
 }
 
-type PortalSection = "overview" | "bookings" | "activity" | "event" | "pricing" | "team" | "finance" | "operations";
+interface SupportRequestRow {
+  id: string;
+  ticket_number: string;
+  requester_name: string;
+  requester_email: string;
+  requester_phone?: string | null;
+  booking_ref?: string | null;
+  category: string;
+  subject: string;
+  description: string;
+  status: "OPEN" | "UNDER_PROCESS" | "RESOLVED";
+  admin_response?: string | null;
+  created_at: string;
+}
+
+type PortalSection = "overview" | "bookings" | "activity" | "event" | "pricing" | "team" | "finance" | "operations" | "support";
 type OperationsReportKind = "attendees" | "gate-entries" | "food-claims";
 
 function toLocalDateTime(value: string) {
@@ -241,6 +256,10 @@ export default function AdminDashboardPage() {
   const [operationsTotal, setOperationsTotal] = useState(0);
   const [operationsOffset, setOperationsOffset] = useState(0);
   const [operationsBusy, setOperationsBusy] = useState(false);
+  const [supportRequests, setSupportRequests] = useState<SupportRequestRow[]>([]);
+  const [supportFilter, setSupportFilter] = useState<"ALL" | "OPEN" | "UNDER_PROCESS" | "RESOLVED">("ALL");
+  const [supportReplyDrafts, setSupportReplyDrafts] = useState<Record<string, string>>({});
+  const [supportBusyId, setSupportBusyId] = useState<string | null>(null);
 
   const loadData = useCallback(async (accessToken: string, requestedEventId: string | undefined, staffRoles: string[]) => {
     const eventList = await apiFetch<{ events: AdminEvent[] }>("/admin/events", {}, accessToken);
@@ -373,9 +392,53 @@ export default function AdminDashboardPage() {
     { id: "finance", label: "Finance & settlements", icon: Wallet },
     { id: "activity", label: "Audit activity", icon: Shield },
     ...(isAdmin ? [{ id: "event" as const, label: "Event controls", icon: RefreshCw }] : []),
+    ...(isAdmin ? [{ id: "support" as const, label: "Support requests", icon: LifeBuoy }] : []),
     { id: "pricing", label: "Ticket pricing", icon: Tag },
     ...(isSuperAdmin ? [{ id: "team" as const, label: "Staff & access", icon: Users }] : []),
   ];
+
+  useEffect(() => {
+    if (!token || !isAdmin || portalSection !== "support") return;
+    const q = supportFilter === "ALL" ? "" : `?status=${supportFilter}`;
+    apiFetch<{ requests: SupportRequestRow[] }>(`/admin/support${q}`, {}, token)
+      .then((res) => {
+        setSupportRequests(res.requests);
+        setSupportReplyDrafts((prev) => {
+          const next = { ...prev };
+          for (const r of res.requests) {
+            if (next[r.id] === undefined) next[r.id] = r.admin_response ?? "";
+          }
+          return next;
+        });
+      })
+      .catch((err) => setStatusMsg(err instanceof Error ? err.message : "Could not load support requests."));
+  }, [token, isAdmin, portalSection, supportFilter]);
+
+  const handleUpdateSupport = async (reqId: string, nextStatus: "UNDER_PROCESS" | "RESOLVED") => {
+    if (!token) return;
+    setSupportBusyId(reqId);
+    setStatusMsg(null);
+    try {
+      const updated = await apiFetch<SupportRequestRow & { email_sent?: boolean }>(
+        `/admin/support/${reqId}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            status: nextStatus,
+            admin_response: supportReplyDrafts[reqId] ?? "",
+            send_email: true,
+          }),
+        },
+        token
+      );
+      setSupportRequests((prev) => prev.map((r) => (r.id === reqId ? updated : r)));
+      setStatusMsg(`Support ticket ${updated.ticket_number} marked ${nextStatus.replace("_", " ")} and user notified via email.`);
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : "Failed to update support ticket.");
+    } finally {
+      setSupportBusyId(null);
+    }
+  };
 
   useEffect(() => {
     if (!token || !eventId || !isSuperAdmin) return;
@@ -1733,6 +1796,108 @@ export default function AdminDashboardPage() {
             </button>
           </div>
         </section>
+        )}
+
+        {portalSection === "support" && isAdmin && (
+          <section className="rounded-2xl border border-zinc-800 bg-zinc-950 p-6">
+            <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h2 className="flex items-center gap-2 text-lg font-extrabold text-white">
+                  <LifeBuoy className="h-5 w-5 text-amber-400" />
+                  Support Requests &amp; Issue Resolution
+                </h2>
+                <p className="text-xs text-zinc-400">
+                  Mark requests as Under Process or Resolved and send an automated status email to the attendee.
+                </p>
+              </div>
+              <div className="flex gap-1.5">
+                {(["ALL", "OPEN", "UNDER_PROCESS", "RESOLVED"] as const).map((st) => (
+                  <button
+                    key={st}
+                    onClick={() => setSupportFilter(st)}
+                    className={`rounded-lg px-3 py-1.5 text-xs font-bold ${
+                      supportFilter === st ? "bg-amber-500 text-zinc-950" : "bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                    }`}
+                  >
+                    {st.replace("_", " ")}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {supportRequests.length === 0 ? (
+              <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-8 text-center text-xs text-zinc-400">
+                No support requests found for this filter.
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {supportRequests.map((req) => (
+                  <div key={req.id} className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-xs font-bold text-amber-400">{req.ticket_number}</span>
+                          <span className="rounded-full bg-zinc-800 px-2 py-0.5 text-[10px] font-bold text-zinc-300">
+                            {req.category}
+                          </span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                              req.status === "RESOLVED"
+                                ? "bg-emerald-500/20 text-emerald-300"
+                                : req.status === "UNDER_PROCESS"
+                                  ? "bg-amber-500/20 text-amber-300"
+                                  : "bg-rose-500/20 text-rose-300"
+                            }`}
+                          >
+                            {req.status.replace("_", " ")}
+                          </span>
+                        </div>
+                        <h3 className="mt-1.5 text-sm font-bold text-white">{req.subject}</h3>
+                        <p className="mt-1 text-xs text-zinc-400">
+                          {req.requester_name} ({req.requester_email}
+                          {req.requester_phone ? ` • ${req.requester_phone}` : ""})
+                          {req.booking_ref ? ` • Ref: ${req.booking_ref}` : ""}
+                        </p>
+                      </div>
+                      <span className="text-[11px] text-zinc-500">{formatDateTime(req.created_at)}</span>
+                    </div>
+
+                    <p className="mt-3 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 text-xs leading-relaxed text-zinc-300">
+                      {req.description}
+                    </p>
+
+                    <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+                      <input
+                        type="text"
+                        value={supportReplyDrafts[req.id] ?? ""}
+                        onChange={(e) =>
+                          setSupportReplyDrafts((prev) => ({ ...prev, [req.id]: e.target.value }))
+                        }
+                        placeholder="Add response / resolution note for the user email..."
+                        className="flex-1 rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-white outline-none focus:border-amber-500"
+                      />
+                      <div className="flex gap-2">
+                        <button
+                          disabled={supportBusyId === req.id}
+                          onClick={() => handleUpdateSupport(req.id, "UNDER_PROCESS")}
+                          className="rounded-xl border border-amber-500/40 bg-amber-500/15 px-3.5 py-2 text-xs font-bold text-amber-300 hover:bg-amber-500/25 disabled:opacity-40"
+                        >
+                          Under Process &amp; Email
+                        </button>
+                        <button
+                          disabled={supportBusyId === req.id}
+                          onClick={() => handleUpdateSupport(req.id, "RESOLVED")}
+                          className="rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-bold text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
+                        >
+                          Resolve &amp; Email
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
         )}
       </main>
     </div>

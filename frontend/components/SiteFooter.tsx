@@ -31,6 +31,7 @@ export function SiteFooter() {
 
           {/* Legal & Staff Links */}
           <div className="flex flex-wrap gap-x-6 gap-y-2 text-xs md:justify-center">
+            <Link href="/support" className="font-semibold text-amber-700 transition hover:text-amber-600">Support &amp; FAQs</Link>
             <Link href="/privacy" className="transition hover:text-indigo-700">Privacy Policy</Link>
             <Link href="/terms" className="transition hover:text-indigo-700">Terms &amp; Conditions</Link>
             <Link href="/refund-policy" className="transition hover:text-indigo-700">Refund Policy</Link>

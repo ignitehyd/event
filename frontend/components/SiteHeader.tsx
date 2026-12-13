@@ -3,7 +3,7 @@
 import Image from "next/image";
 import Link from "next/link";
 import { motion, useReducedMotion } from "motion/react";
-import { Sparkles, Ticket } from "lucide-react";
+import { LifeBuoy, Sparkles, Ticket } from "lucide-react";
 
 export function SiteHeader() {
   const prefersReducedMotion = useReducedMotion();
@@ -43,12 +43,23 @@ export function SiteHeader() {
           <Link href="/#tickets" className="site-nav-link" data-active="false">
             Passes
           </Link>
+          <Link href="/support" className="site-nav-link" data-active="false">
+            Support &amp; FAQs
+          </Link>
           <Link href="/auth/login" className="site-nav-link" data-active="false">
             Staff portal
           </Link>
         </nav>
 
         <div className="flex items-center gap-2">
+          <Link
+            href="/support"
+            aria-label="Support and FAQs"
+            className="inline-flex min-h-10 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-[10px] font-bold text-slate-800 shadow-xs transition hover:border-amber-500 hover:text-amber-700 sm:px-3.5 sm:text-xs"
+          >
+            <LifeBuoy aria-hidden="true" className="h-3.5 w-3.5 text-amber-600" />
+            <span>Support</span>
+          </Link>
           <Link
             href="/#tickets"
             aria-label="Choose ticket passes"

@@ -206,3 +206,47 @@ def queue_and_send_validation_email(
         prepared["subject"],
         prepared["html"],
     )
+
+
+def send_support_status_email(
+    recipient: str,
+    requester_name: str,
+    ticket_number: str,
+    subject_line: str,
+    status_label: str,
+    admin_response: Optional[str] = None,
+) -> None:
+    readable_status = {
+        "OPEN": "Received (Open)",
+        "UNDER_PROCESS": "Under Process",
+        "RESOLVED": "Resolved",
+    }.get(status_label, status_label)
+    badge_color = "#10b981" if status_label == "RESOLVED" else "#f59e0b"
+    note_html = (
+        f'<div style="background:#18181b;border-left:3px solid {badge_color};padding:14px 16px;margin:16px 0;border-radius:8px;">'
+        f'<div style="font-size:11px;color:#a1a1aa;text-transform:uppercase;letter-spacing:1px;margin-bottom:4px;">Support Team Update</div>'
+        f'<div style="font-size:14px;color:#f4f4f5;line-height:1.5;">{escape(admin_response)}</div>'
+        f'</div>'
+        if admin_response
+        else ""
+    )
+    subject = f"[{ticket_number}] Support Update: {readable_status} — IGNITE.HYD"
+    html = f"""
+    <div style="font-family:Inter,Arial,sans-serif;background:#09090b;color:#f4f4f5;padding:32px;border-radius:16px;max-width:560px;margin:auto;border:1px solid #27272a;">
+      <h2 style="margin:0 0 4px;color:#ffffff;letter-spacing:2px;">IGNITE.HYD SUPPORT</h2>
+      <p style="margin:0 0 20px;color:#fbbf24;font-size:12px;letter-spacing:1px;">TICKET {escape(ticket_number)} • {escape(readable_status.upper())}</p>
+      <p style="font-size:15px;">Hi <strong>{escape(requester_name)}</strong>,</p>
+      <p style="font-size:14px;color:#d4d4d8;line-height:1.6;">
+        Your support request (<strong>{escape(subject_line)}</strong>) is currently marked as
+        <strong style="color:{badge_color};">{escape(readable_status)}</strong>.
+      </p>
+      {note_html}
+      <p style="font-size:13px;color:#a1a1aa;line-height:1.6;">
+        Need further help? Write to <a href="mailto:contact@ignitehyd.in" style="color:#fbbf24;">contact@ignitehyd.in</a>
+        with your ticket number <strong>{escape(ticket_number)}</strong>. Do not reply to this automated no-reply email.
+      </p>
+      <hr style="border:none;border-top:1px solid #27272a;margin:24px 0;" />
+      <p style="font-size:11px;color:#71717a;margin:0;">Built by <strong style="color:#2dd4bf;">Rudvay Tech</strong> — Powering Intelligent Security</p>
+    </div>
+    """
+    _send_smtp(recipient, subject, html)

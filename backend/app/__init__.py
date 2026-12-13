@@ -8,7 +8,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
-from app.api.v1 import admin, auth, bookings, events, offline, otp, payments, tickets, validation
+from app.api.v1 import admin, auth, bookings, events, offline, otp, payments, support, tickets, validation
 
 
 def create_app(testing: bool = False) -> FastAPI:
@@ -54,5 +54,6 @@ def create_app(testing: bool = False) -> FastAPI:
     app.include_router(tickets.router, prefix="/api/v1")
     app.include_router(validation.router, prefix="/api/v1")
     app.include_router(admin.router, prefix="/api/v1")
+    app.include_router(support.router, prefix="/api/v1")
 
     return app

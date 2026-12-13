@@ -345,6 +345,23 @@ class DatabaseManager:
                 ip_address TEXT,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS support_requests (
+                id TEXT PRIMARY KEY,
+                ticket_number TEXT UNIQUE NOT NULL,
+                requester_name TEXT NOT NULL,
+                requester_email TEXT NOT NULL,
+                requester_phone TEXT,
+                booking_ref TEXT,
+                category TEXT NOT NULL DEFAULT 'OTHER',
+                subject TEXT NOT NULL,
+                description TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'OPEN',
+                admin_response TEXT,
+                resolved_by TEXT,
+                resolved_at TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
             """
         )
 
