@@ -919,3 +919,61 @@ def test_finance_reports_and_settlement_ledger_are_event_scoped_and_audited(clie
         "SELECT action FROM audit_logs WHERE entity_type = 'FINANCE_SETTLEMENT' AND entity_id = %s AND action = 'FINANCE_SETTLEMENT_REVERSED'",
         (settlement_id,),
     )["action"] == "FINANCE_SETTLEMENT_REVERSED"
+
+
+def test_gate_validation_disabled_and_admin_settings_and_booking_window(client: TestClient, monkeypatch):
+    monkeypatch.setattr(booking_service, "queue_and_send_ticket_email", lambda *_args: None)
+    sa_headers = {"X-Test-User-Roles": "SUPER_ADMIN", "X-Test-User-Id": assign_test_staff("SUPER_ADMIN")}
+
+    settings_res = client.get("/api/v1/admin/settings", headers=sa_headers)
+    assert settings_res.status_code == 200
+    assert "early_bird_global" in settings_res.json()
+    assert "convenience_fee" in settings_res.json()
+
+    # Create offline ticket, then disable gate validation on the event
+    collector_id = assign_test_staff("OFFLINE_COLLECTOR")
+    sold = client.post(
+        "/api/v1/offline/registrations",
+        headers={"X-Test-User-Roles": "OFFLINE_COLLECTOR", "X-Test-User-Id": collector_id},
+        json={
+            "event_id": EVENT_ID,
+            "buyer_name": "Gate Toggle Buyer",
+            "buyer_email": "gate-toggle@example.com",
+            "buyer_phone": "9876543210",
+            "items": [{"tier_id": STD_SINGLE_TIER_ID, "quantity": 1}],
+        },
+    ).json()
+    gate_headers = {"X-Test-User-Roles": "GATE_STAFF", "X-Test-User-Id": assign_test_staff("GATE_STAFF")}
+    db.execute("UPDATE events SET gate_validation_enabled = 0 WHERE id = %s", (EVENT_ID,))
+    blocked_lookup = client.post(
+        "/api/v1/validation/gate/lookup",
+        headers=gate_headers,
+        json={"event_id": EVENT_ID, "ticket_code": sold["ticket_code"]},
+    )
+    blocked_validate = client.post(
+        "/api/v1/validation/gate/validate",
+        headers=gate_headers,
+        json={"event_id": EVENT_ID, "ticket_id": sold["ticket_id"], "headcount_entered": 1, "method": "MANUAL"},
+    )
+    db.execute("UPDATE events SET gate_validation_enabled = 1 WHERE id = %s", (EVENT_ID,))
+    assert blocked_lookup.status_code == 400
+    assert blocked_validate.status_code == 400
+
+    # Booking close window enforcement
+    db.execute(
+        "UPDATE events SET booking_close_at = %s WHERE id = %s",
+        ((datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(), EVENT_ID),
+    )
+    closed_res = client.post(
+        "/api/v1/offline/registrations",
+        headers={"X-Test-User-Roles": "OFFLINE_COLLECTOR", "X-Test-User-Id": collector_id},
+        json={
+            "event_id": EVENT_ID,
+            "buyer_name": "Closed Window Buyer",
+            "buyer_email": "closed-window@example.com",
+            "buyer_phone": "9876543210",
+            "items": [{"tier_id": STD_SINGLE_TIER_ID, "quantity": 1}],
+        },
+    )
+    db.execute("UPDATE events SET booking_close_at = '2026-12-31T23:30:00+05:30' WHERE id = %s", (EVENT_ID,))
+    assert closed_res.status_code == 409

@@ -18,6 +18,7 @@ class DatabaseManager:
         self.use_sqlite = settings.USE_SQLITE
         self.sqlite_path = os.getenv("SQLITE_DB_PATH", "ignite_hyd_dev.db")
         self._pg_pool = None
+        self._pg_pool_lock = threading.Lock()
         if self.use_sqlite:
             self._init_sqlite()
 
@@ -462,12 +463,35 @@ class DatabaseManager:
                 p,
             )
 
+    def _get_pg_pool(self):
+        if self._pg_pool is None:
+            with self._pg_pool_lock:
+                if self._pg_pool is None:
+                    import psycopg2.extras
+                    import psycopg2.pool
+
+                    if not settings.DATABASE_URL:
+                        raise RuntimeError("DATABASE_URL is not configured.")
+                    self._pg_pool = psycopg2.pool.ThreadedConnectionPool(
+                        minconn=1,
+                        maxconn=10,
+                        dsn=settings.DATABASE_URL,
+                        cursor_factory=psycopg2.extras.RealDictCursor,
+                        connect_timeout=10,
+                        keepalives=1,
+                        keepalives_idle=30,
+                        keepalives_interval=10,
+                        keepalives_count=5,
+                    )
+        return self._pg_pool
+
     def _get_pg_conn(self):
-        import psycopg2
-        import psycopg2.extras
-        if not settings.DATABASE_URL:
-            raise RuntimeError("DATABASE_URL is not configured.")
-        return psycopg2.connect(settings.DATABASE_URL, cursor_factory=psycopg2.extras.RealDictCursor)
+        pool = self._get_pg_pool()
+        conn = pool.getconn()
+        if conn.closed:
+            pool.putconn(conn, close=True)
+            conn = pool.getconn()
+        return conn
 
     def _adapt_sql(self, sql: str) -> str:
         if self.use_sqlite:
@@ -490,15 +514,28 @@ class DatabaseManager:
                 finally:
                     conn.close()
         else:
+            import psycopg2
+
+            pool = self._get_pg_pool()
             conn = self._get_pg_conn()
+            broken = False
             try:
                 yield conn
                 conn.commit()
+            except (psycopg2.OperationalError, psycopg2.InterfaceError):
+                broken = True
+                if not conn.closed:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                raise
             except Exception:
-                conn.rollback()
+                if not conn.closed:
+                    conn.rollback()
                 raise
             finally:
-                conn.close()
+                pool.putconn(conn, close=bool(broken or conn.closed))
 
     def fetch_all(self, sql: str, params: Tuple[Any, ...] = ()) -> List[Dict[str, Any]]:
         q = self._adapt_sql(sql)

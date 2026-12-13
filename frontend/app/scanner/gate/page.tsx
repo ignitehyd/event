@@ -51,6 +51,11 @@ export default function GateScannerPage() {
 
   useEffect(() => {
     let active = true;
+    const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (active && session?.access_token) {
+        setToken(session.access_token);
+      }
+    });
     supabase.auth.getSession().then(async ({ data }) => {
       const accessToken = data.session?.access_token;
       if (!accessToken) {
@@ -79,6 +84,7 @@ export default function GateScannerPage() {
     });
     return () => {
       active = false;
+      authListener.subscription.unsubscribe();
     };
   }, [router]);
 
@@ -108,7 +114,11 @@ export default function GateScannerPage() {
       setHeadcount(Math.max(1, res.admits_remaining));
       setLastLatencyMs(Math.round(performance.now() - startedAt));
     } catch (err) {
-      setMessage({ type: "err", text: err instanceof Error ? err.message : "Lookup failed." });
+      const text = err instanceof Error ? err.message : "Lookup failed.";
+      if (soundEnabled) {
+        playFeedbackSound(text.toLowerCase().includes("already") ? "already_used" : "invalid");
+      }
+      setMessage({ type: "err", text });
     } finally {
       setValidating(false);
     }
@@ -185,7 +195,11 @@ export default function GateScannerPage() {
       setTicket(null);
       setManualCode("");
     } catch (err) {
-      setMessage({ type: "err", text: err instanceof Error ? err.message : "Validation failed." });
+      const text = err instanceof Error ? err.message : "Validation failed.";
+      if (soundEnabled) {
+        playFeedbackSound(text.toLowerCase().includes("already") ? "already_used" : "invalid");
+      }
+      setMessage({ type: "err", text });
     } finally {
       setValidating(false);
     }

@@ -36,6 +36,11 @@ export default function OfflineSalesPage() {
 
   useEffect(() => {
     let active = true;
+    const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (active && session?.access_token) {
+        setToken(session.access_token);
+      }
+    });
     const load = async () => {
       const { data } = await supabase.auth.getSession();
       const accessToken = data.session?.access_token;
@@ -71,6 +76,7 @@ export default function OfflineSalesPage() {
     void load();
     return () => {
       active = false;
+      authListener.subscription.unsubscribe();
     };
   }, [router]);
 

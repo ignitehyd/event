@@ -1,19 +1,19 @@
 import json
-from typing import Optional
+from typing import Any, Dict, Optional
 from fastapi import APIRouter, HTTPException, Query, status
 
 from app.db import db
-from app.services.pricing_service import resolve_active_pricing_phase_from_rows
+from app.services.pricing_service import (
+    get_cached_event_catalog,
+    resolve_active_pricing_phase_from_rows,
+    set_cached_event_catalog,
+)
 
 router = APIRouter(prefix="/events", tags=["Events"])
 
 
 def _build_event_catalog(event: dict, access_code: Optional[str] = None) -> dict:
     active_filter = 1 if db.use_sqlite else True
-    categories = db.fetch_all(
-        "SELECT * FROM ticket_categories WHERE event_id = %s AND is_active = %s ORDER BY display_order",
-        (event["id"], active_filter),
-    )
     setting_rows = db.fetch_all(
         "SELECT key, value FROM system_settings WHERE key IN (%s, %s)",
         ("early_bird_global", "convenience_fee"),
@@ -24,68 +24,98 @@ def _build_event_catalog(event: dict, access_code: Optional[str] = None) -> dict
         settings_by_key[row["key"]] = json.loads(value) if isinstance(value, str) else value
     global_eb = settings_by_key.get("early_bird_global", {"enabled": True, "require_access_code": False})
     conv_fee = settings_by_key.get("convenience_fee", {"enabled": True, "type": "PERCENTAGE", "value": 2.5})
-    tiers = db.fetch_all(
+
+    catalog_rows = db.fetch_all(
         """
-        SELECT tt.* FROM ticket_tiers tt
-        JOIN ticket_categories tc ON tc.id = tt.category_id
-        WHERE tc.event_id = %s AND tc.is_active = %s AND tt.is_active = %s
+        SELECT tc.id AS cat_id, tc.code AS cat_code, tc.name AS cat_name, tc.description AS cat_desc,
+               tc.perks AS cat_perks, tc.display_order AS cat_order,
+               tt.id AS tier_id, tt.code AS tier_code, tt.name AS tier_name, tt.description AS tier_desc,
+               tt.admits_count, tt.max_per_order, tt.display_order AS tier_order,
+               tpp.id AS phase_id, tpp.phase_type, tpp.price, tpp.is_enabled AS phase_enabled,
+               tpp.quota_limit, tpp.sold_count, tpp.starts_at, tpp.ends_at, tpp.access_code_hash
+        FROM ticket_categories tc
+        LEFT JOIN ticket_tiers tt ON tt.category_id = tc.id AND tt.is_active = %s
+        LEFT JOIN tier_pricing_phases tpp ON tpp.tier_id = tt.id
+        WHERE tc.event_id = %s AND tc.is_active = %s
         ORDER BY tc.display_order, tt.display_order
         """,
-        (event["id"], active_filter, active_filter),
+        (active_filter, event["id"], active_filter),
     )
-    tiers_by_category = {}
-    for tier in tiers:
-        tiers_by_category.setdefault(tier["category_id"], []).append(tier)
 
-    phases = db.fetch_all(
-        """
-        SELECT tpp.* FROM tier_pricing_phases tpp
-        JOIN ticket_tiers tt ON tt.id = tpp.tier_id
-        JOIN ticket_categories tc ON tc.id = tt.category_id
-        WHERE tc.event_id = %s AND tc.is_active = %s AND tt.is_active = %s
-        """,
-        (event["id"], active_filter, active_filter),
-    )
-    phases_by_tier = {}
-    for phase in phases:
-        phases_by_tier.setdefault(phase["tier_id"], []).append(phase)
+    categories_map: Dict[str, Dict[str, Any]] = {}
+    tiers_map: Dict[str, Dict[str, Any]] = {}
+    phases_by_tier: Dict[str, list] = {}
+
+    for row in catalog_rows:
+        cat_id = row["cat_id"]
+        if cat_id not in categories_map:
+            perks = row.get("cat_perks", "[]")
+            if isinstance(perks, str):
+                perks = json.loads(perks)
+            categories_map[cat_id] = {
+                "id": cat_id,
+                "code": row["cat_code"],
+                "name": row["cat_name"],
+                "description": row["cat_desc"],
+                "perks": perks,
+                "tier_ids": [],
+            }
+
+        tier_id = row.get("tier_id")
+        if tier_id and tier_id not in tiers_map:
+            tiers_map[tier_id] = {
+                "id": tier_id,
+                "code": row["tier_code"],
+                "name": row["tier_name"],
+                "description": row["tier_desc"],
+                "admits_count": int(row["admits_count"]),
+                "max_per_order": int(row["max_per_order"]),
+            }
+            categories_map[cat_id]["tier_ids"].append(tier_id)
+
+        phase_id = row.get("phase_id")
+        if tier_id and phase_id:
+            phases_by_tier.setdefault(tier_id, []).append(
+                {
+                    "id": phase_id,
+                    "phase_type": row["phase_type"],
+                    "price": row["price"],
+                    "is_enabled": row["phase_enabled"],
+                    "quota_limit": row["quota_limit"],
+                    "sold_count": row["sold_count"],
+                    "starts_at": row["starts_at"],
+                    "ends_at": row["ends_at"],
+                    "access_code_hash": row["access_code_hash"],
+                }
+            )
 
     result_cats = []
-    for cat in categories:
-        perks = cat.get("perks", "[]")
-        if isinstance(perks, str):
-            perks = json.loads(perks)
-
+    for cat in categories_map.values():
         result_tiers = []
-        for tier in tiers_by_category.get(cat["id"], []):
-            tier_phases = phases_by_tier.get(tier["id"], [])
+        for tier_id in cat["tier_ids"]:
+            tier = tiers_map[tier_id]
+            tier_phases = phases_by_tier.get(tier_id, [])
             try:
                 active_phase = resolve_active_pricing_phase_from_rows(tier_phases, global_eb, access_code)
             except HTTPException:
                 active_phase = None
 
-            sanitized_phases = []
-            for p in tier_phases:
-                sanitized_phases.append(
-                    {
-                        "id": p["id"],
-                        "phase_type": p["phase_type"],
-                        "price": float(p["price"]),
-                        "is_enabled": bool(p["is_enabled"]),
-                        "quota_limit": p["quota_limit"],
-                        "sold_count": int(p["sold_count"]),
-                        "requires_access_code": bool(p.get("access_code_hash")),
-                    }
-                )
+            sanitized_phases = [
+                {
+                    "id": p["id"],
+                    "phase_type": p["phase_type"],
+                    "price": float(p["price"]),
+                    "is_enabled": bool(p["is_enabled"]),
+                    "quota_limit": p["quota_limit"],
+                    "sold_count": int(p["sold_count"]),
+                    "requires_access_code": bool(p.get("access_code_hash")),
+                }
+                for p in tier_phases
+            ]
 
             result_tiers.append(
                 {
-                    "id": tier["id"],
-                    "code": tier["code"],
-                    "name": tier["name"],
-                    "description": tier["description"],
-                    "admits_count": int(tier["admits_count"]),
-                    "max_per_order": int(tier["max_per_order"]),
+                    **tier,
                     "active_phase": {
                         "id": active_phase["id"],
                         "phase_type": active_phase["phase_type"],
@@ -103,7 +133,7 @@ def _build_event_catalog(event: dict, access_code: Optional[str] = None) -> dict
                 "code": cat["code"],
                 "name": cat["name"],
                 "description": cat["description"],
-                "perks": perks,
+                "perks": cat["perks"],
                 "tiers": result_tiers,
             }
         )
@@ -127,7 +157,13 @@ def list_events():
 
 @router.get("/{slug}")
 def get_event_by_slug(slug: str, access_code: Optional[str] = Query(default=None)):
+    cached = get_cached_event_catalog(slug, access_code)
+    if cached is not None:
+        return cached
+
     event = db.fetch_one("SELECT * FROM events WHERE slug = %s", (slug,))
     if not event or event["status"] not in ("PUBLISHED", "LIVE", "REGISTRATION_CLOSED"):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found.")
-    return _build_event_catalog(event, access_code=access_code)
+    catalog = _build_event_catalog(event, access_code=access_code)
+    set_cached_event_catalog(slug, access_code, catalog)
+    return catalog

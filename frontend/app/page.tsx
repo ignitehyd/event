@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
+import Script from "next/script";
 import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowRight,
@@ -33,6 +34,39 @@ declare global {
   interface Window {
     Razorpay: new (options: Record<string, unknown>) => { open: () => void };
   }
+}
+
+interface PendingCheckoutOrder {
+  fingerprint: string;
+  booking_id: string;
+  booking_ref: string;
+  guest_token: string;
+  razorpay_key_id?: string;
+  order_id: string;
+  amount: number;
+  currency: string;
+}
+
+function loadRazorpayCheckoutScript(): Promise<void> {
+  if (typeof window === "undefined") return Promise.reject(new Error("Browser required."));
+  if (window.Razorpay) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const existing = document.querySelector<HTMLScriptElement>('script[src="https://checkout.razorpay.com/v1/checkout.js"]');
+    if (existing) {
+      existing.addEventListener("load", () => (window.Razorpay ? resolve() : reject(new Error("Razorpay checkout failed to initialize."))), { once: true });
+      existing.addEventListener("error", () => reject(new Error("Could not load Razorpay checkout.js. Check network or ad-blocker.")), { once: true });
+      window.setTimeout(() => {
+        if (window.Razorpay) resolve();
+      }, 300);
+      return;
+    }
+    const script = document.createElement("script");
+    script.src = "https://checkout.razorpay.com/v1/checkout.js";
+    script.async = true;
+    script.onload = () => (window.Razorpay ? resolve() : reject(new Error("Razorpay checkout failed to initialize.")));
+    script.onerror = () => reject(new Error("Could not load Razorpay checkout.js. Check network or ad-blocker."));
+    document.body.appendChild(script);
+  });
 }
 
 function CountdownTimer({ targetIso }: { targetIso: string }) {
@@ -99,6 +133,7 @@ export default function HomePage() {
   const [payLoading, setPayLoading] = useState(false);
   const [verifyingPayment, setVerifyingPayment] = useState(false);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
+  const [pendingCheckout, setPendingCheckout] = useState<PendingCheckoutOrder | null>(null);
 
   const loadCatalog = async (code?: string) => {
     try {
@@ -114,7 +149,23 @@ export default function HomePage() {
   };
 
   useEffect(() => {
-    loadCatalog();
+    let active = true;
+    apiFetch<EventCatalog>("/events/ignite-hyd-nye")
+      .then((data) => {
+        if (!active) return;
+        setEventData(data);
+        setError(null);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setError(err instanceof Error ? err.message : "Failed to load event.");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -233,6 +284,7 @@ export default function HomePage() {
     setOtpCode("");
     setResendCooldown(0);
     setCheckoutError(null);
+    setPendingCheckout(null);
   };
 
   const handleProceedToPay = async () => {
@@ -249,39 +301,89 @@ export default function HomePage() {
 
     setPayLoading(true);
     try {
-      const booking = await apiFetch<{
-        booking_id: string;
-        booking_ref: string;
-        guest_token: string;
-        total_amount: number;
-      }>("/bookings", {
-        method: "POST",
-        body: JSON.stringify({
-          event_id: eventData.id,
-          buyer_name: buyerName.trim(),
-          buyer_email: buyerEmail.trim(),
-          buyer_phone: buyerPhone.trim(),
-          email_verification_token: emailVerifiedToken,
-          early_bird_access_code: accessCode.trim() || null,
-          items: cartSummary.items.map((i) => ({ tier_id: i.tier.id, quantity: i.qty })),
-        }),
+      await loadRazorpayCheckoutScript();
+      const fingerprint = JSON.stringify({
+        event_id: eventData.id,
+        buyer_name: buyerName.trim(),
+        buyer_email: buyerEmail.trim().toLowerCase(),
+        buyer_phone: buyerPhone.trim(),
+        access_code: accessCode.trim(),
+        items: cartSummary.items.map((i) => ({ tier_id: i.tier.id, quantity: i.qty })),
       });
 
-      const order = await apiFetch<{
-        already_paid: boolean;
-        ticket_id?: string;
-        razorpay_key_id?: string;
-        order_id?: string;
-        amount?: number;
-        currency?: string;
-      }>("/payments/create-order", {
-        method: "POST",
-        body: JSON.stringify({ booking_id: booking.booking_id, guest_token: booking.guest_token }),
-      });
+      let bookingId: string;
+      let bookingRef: string;
+      let guestToken: string;
+      let orderId: string;
+      let amount: number;
+      let currency: string;
+      let razorpayKeyId: string | undefined;
 
-      if (order.already_paid && order.ticket_id) {
-        router.push(`/tickets/${order.ticket_id}?token=${encodeURIComponent(booking.guest_token)}`);
-        return;
+      if (pendingCheckout && pendingCheckout.fingerprint === fingerprint) {
+        bookingId = pendingCheckout.booking_id;
+        bookingRef = pendingCheckout.booking_ref;
+        guestToken = pendingCheckout.guest_token;
+        orderId = pendingCheckout.order_id;
+        amount = pendingCheckout.amount;
+        currency = pendingCheckout.currency;
+        razorpayKeyId = pendingCheckout.razorpay_key_id;
+      } else {
+        const booking = await apiFetch<{
+          booking_id: string;
+          booking_ref: string;
+          guest_token: string;
+          total_amount: number;
+        }>("/bookings", {
+          method: "POST",
+          body: JSON.stringify({
+            event_id: eventData.id,
+            buyer_name: buyerName.trim(),
+            buyer_email: buyerEmail.trim(),
+            buyer_phone: buyerPhone.trim(),
+            email_verification_token: emailVerifiedToken,
+            early_bird_access_code: accessCode.trim() || null,
+            items: cartSummary.items.map((i) => ({ tier_id: i.tier.id, quantity: i.qty })),
+          }),
+        });
+
+        const order = await apiFetch<{
+          already_paid: boolean;
+          ticket_id?: string;
+          razorpay_key_id?: string;
+          order_id?: string;
+          amount?: number;
+          currency?: string;
+        }>("/payments/create-order", {
+          method: "POST",
+          body: JSON.stringify({ booking_id: booking.booking_id, guest_token: booking.guest_token }),
+        });
+
+        if (order.already_paid && order.ticket_id) {
+          router.push(`/tickets/${order.ticket_id}?token=${encodeURIComponent(booking.guest_token)}`);
+          return;
+        }
+        if (!order.order_id || !order.amount) {
+          throw new Error("Payment order could not be initialized.");
+        }
+
+        bookingId = booking.booking_id;
+        bookingRef = booking.booking_ref;
+        guestToken = booking.guest_token;
+        orderId = order.order_id;
+        amount = order.amount;
+        currency = order.currency || "INR";
+        razorpayKeyId = order.razorpay_key_id;
+
+        setPendingCheckout({
+          fingerprint,
+          booking_id: bookingId,
+          booking_ref: bookingRef,
+          guest_token: guestToken,
+          razorpay_key_id: razorpayKeyId,
+          order_id: orderId,
+          amount,
+          currency,
+        });
       }
 
       if (!window.Razorpay) {
@@ -289,12 +391,12 @@ export default function HomePage() {
       }
 
       const rzp = new window.Razorpay({
-        key: order.razorpay_key_id || process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID,
-        amount: order.amount,
-        currency: order.currency || "INR",
+        key: razorpayKeyId || process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID,
+        amount,
+        currency,
         name: "IGNITE.HYD",
-        description: `New Year's Eve Passes (${booking.booking_ref})`,
-        order_id: order.order_id,
+        description: `New Year's Eve Passes (${bookingRef})`,
+        order_id: orderId,
         prefill: {
           name: buyerName.trim(),
           email: buyerEmail.trim(),
@@ -314,16 +416,18 @@ export default function HomePage() {
             const verified = await apiFetch<{ ticket_id: string; guest_token: string }>("/payments/verify", {
               method: "POST",
               body: JSON.stringify({
-                booking_id: booking.booking_id,
-                guest_token: booking.guest_token,
+                booking_id: bookingId,
+                guest_token: guestToken,
                 razorpay_order_id: response.razorpay_order_id,
                 razorpay_payment_id: response.razorpay_payment_id,
                 razorpay_signature: response.razorpay_signature,
               }),
             });
+            setPendingCheckout(null);
             router.push(`/tickets/${verified.ticket_id}?token=${encodeURIComponent(verified.guest_token)}`);
           } catch (err) {
             setVerifyingPayment(false);
+            setPayLoading(false);
             setCheckoutError(err instanceof Error ? err.message : "Payment verification failed.");
           }
         },
@@ -336,9 +440,14 @@ export default function HomePage() {
   };
 
   const currentCategory = eventData?.categories.find((c) => c.code === activeCategory);
+  const requiresAccessCode =
+    Boolean(eventData?.early_bird_global?.require_access_code) ||
+    Boolean(eventData?.categories.some((c) => c.tiers.some((t) => t.phases.some((p) => p.requires_access_code))));
+  const onlineBookingOpen = Boolean(eventData?.event_setup_confirmed && eventData?.allow_online);
 
   return (
     <div className="flex min-h-screen flex-col bg-[#050507]">
+      <Script src="https://checkout.razorpay.com/v1/checkout.js" strategy="afterInteractive" />
       <SiteHeader />
 
       {/* HERO SECTION */}
@@ -435,7 +544,7 @@ export default function HomePage() {
       </section>
 
       {/* EVENT HIGHLIGHTS */}
-      <section className="border-b border-zinc-900 bg-zinc-950/60">
+      <section id="experience" className="border-b border-zinc-900 bg-zinc-950/60">
         <div className="mx-auto grid max-w-6xl gap-4 px-4 py-8 sm:grid-cols-3 sm:px-6">
           {[
             {
@@ -526,7 +635,7 @@ export default function HomePage() {
         </div>
 
         {/* Optional Early Bird Access Code */}
-        {eventData?.early_bird_global?.require_access_code && (
+        {requiresAccessCode && (
           <div className="mb-6 flex flex-wrap items-center gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/5 p-4">
             <Lock className="h-4 w-4 text-amber-400" />
             <span className="text-xs font-medium text-amber-200">Have an Early Bird Access Code?</span>
@@ -557,6 +666,14 @@ export default function HomePage() {
         {error && (
           <div className="rounded-2xl border border-red-500/30 bg-red-500/10 p-6 text-sm text-red-300">
             {error}
+          </div>
+        )}
+
+        {!loading && eventData && !onlineBookingOpen && (
+          <div className="mb-6 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs text-amber-200">
+            {!eventData.event_setup_confirmed
+              ? "Ticket sales are currently paused pending organizer confirmation."
+              : "Online ticket sales are currently disabled for this event."}
           </div>
         )}
 
@@ -663,7 +780,7 @@ export default function HomePage() {
 
       {/* STICKY BOOKMYSHOW-STYLE BOTTOM CART BAR */}
       <AnimatePresence>
-        {cartSummary.totalPasses > 0 && (
+        {cartSummary.totalPasses > 0 && onlineBookingOpen && (
           <motion.div
             initial={{ y: 100, opacity: 0 }}
             animate={{ y: 0, opacity: 1 }}
@@ -703,6 +820,8 @@ export default function HomePage() {
             className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/80 p-4 backdrop-blur-sm"
           >
             <motion.div
+              role="dialog"
+              aria-modal="true"
               initial={{ scale: 0.94, y: 20 }}
               animate={{ scale: 1, y: 0 }}
               exit={{ scale: 0.94, y: 20 }}

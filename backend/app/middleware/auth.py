@@ -39,7 +39,7 @@ def _decode_supabase_jwt(token: str) -> Dict[str, Any]:
         return jwt.decode(
             token,
             settings.SUPABASE_JWT_SECRET,
-            algorithms=["HS256", "RS256", "ES256"],
+            algorithms=["HS256"],
             audience="authenticated",
             issuer=issuer,
             options={"require": ["exp", "iat", "sub", "aud", "iss"]},
@@ -82,19 +82,21 @@ def get_current_staff(
     if not user_id:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token missing subject.")
 
-    profile = db.fetch_one("SELECT id, email, full_name, is_active FROM staff_profiles WHERE id = %s", (user_id,))
-    if not profile or not profile.get("is_active"):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Staff account is inactive or not found.")
-
-    role_rows = db.fetch_all(
+    rows = db.fetch_all(
         """
-        SELECT r.name FROM roles r
-        JOIN user_roles ur ON ur.role_id = r.id
-        WHERE ur.user_id = %s
+        SELECT sp.id, sp.email, sp.full_name, sp.is_active, r.name AS role_name
+        FROM staff_profiles sp
+        LEFT JOIN user_roles ur ON ur.user_id = sp.id
+        LEFT JOIN roles r ON r.id = ur.role_id
+        WHERE sp.id = %s
         """,
         (user_id,),
     )
-    roles = [r["name"] for r in role_rows]
+    if not rows or not rows[0].get("is_active"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Staff account is inactive or not found.")
+
+    profile = rows[0]
+    roles = list(dict.fromkeys(r["role_name"] for r in rows if r.get("role_name")))
     return {
         "id": profile["id"],
         "email": profile["email"],

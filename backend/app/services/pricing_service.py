@@ -1,10 +1,37 @@
 import json
+import threading
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
 from fastapi import HTTPException, status
 
 from app.db import db
 from app.utils.security import sha256_hex
+
+_CATALOG_CACHE_TTL_SECONDS = 5.0
+_CATALOG_CACHE: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+_CATALOG_CACHE_LOCK = threading.Lock()
+
+
+def get_cached_event_catalog(slug: str, access_code: Optional[str]) -> Optional[Dict[str, Any]]:
+    cache_key = (slug, (access_code or "").strip())
+    now = time.monotonic()
+    with _CATALOG_CACHE_LOCK:
+        cached = _CATALOG_CACHE.get(cache_key)
+        if cached and cached[0] > now:
+            return cached[1]
+    return None
+
+
+def set_cached_event_catalog(slug: str, access_code: Optional[str], catalog: Dict[str, Any]) -> None:
+    cache_key = (slug, (access_code or "").strip())
+    with _CATALOG_CACHE_LOCK:
+        _CATALOG_CACHE[cache_key] = (time.monotonic() + _CATALOG_CACHE_TTL_SECONDS, catalog)
+
+
+def invalidate_event_catalog_cache() -> None:
+    with _CATALOG_CACHE_LOCK:
+        _CATALOG_CACHE.clear()
 
 
 def get_system_setting(key: str, default: Dict[str, Any]) -> Dict[str, Any]:
@@ -34,6 +61,8 @@ def resolve_active_pricing_phase_from_rows(
     phases: list[Dict[str, Any]],
     global_eb: Dict[str, Any],
     access_code: Optional[str] = None,
+    pending_counts_by_phase: Optional[Dict[str, int]] = None,
+    requested_qty: int = 1,
 ) -> Dict[str, Any]:
     by_type = {p["phase_type"]: p for p in phases}
 
@@ -41,7 +70,8 @@ def resolve_active_pricing_phase_from_rows(
     fixed = by_type.get("FIXED")
 
     if eb and bool(global_eb.get("enabled", True)) and bool(eb.get("is_enabled")):
-        quota_ok = eb["quota_limit"] is None or int(eb["sold_count"]) < int(eb["quota_limit"])
+        pending = (pending_counts_by_phase or {}).get(eb["id"], 0)
+        quota_ok = eb["quota_limit"] is None or (int(eb["sold_count"]) + pending + max(0, requested_qty - 1)) < int(eb["quota_limit"])
         window_ok = _within_window(eb.get("starts_at"), eb.get("ends_at"))
         code_ok = True
         if eb.get("access_code_hash"):

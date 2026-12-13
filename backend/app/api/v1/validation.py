@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, BackgroundTasks, Depends
 from app.middleware.auth import require_event_assignment, require_roles
 from app.schemas.validation import FoodValidateRequest, GateLookupRequest, GateValidateRequest
 from app.services.ticket_service import (
@@ -19,7 +19,11 @@ def gate_lookup(req: GateLookupRequest, staff: dict = Depends(require_roles("GAT
 
 
 @router.post("/gate/validate")
-def gate_validate(req: GateValidateRequest, staff: dict = Depends(require_roles("GATE_STAFF", "EVENT_MANAGER", "ADMIN"))):
+def gate_validate(
+    req: GateValidateRequest,
+    background_tasks: BackgroundTasks,
+    staff: dict = Depends(require_roles("GATE_STAFF", "EVENT_MANAGER", "ADMIN")),
+):
     role = "GATE_STAFF" if "GATE_STAFF" in staff["roles"] else "EVENT_MANAGER"
     require_event_assignment(staff, req.event_id, role)
     return validate_gate_entry(
@@ -30,6 +34,7 @@ def gate_validate(req: GateValidateRequest, staff: dict = Depends(require_roles(
         method=req.method,
         gate_location=req.gate_location or "Main Gate",
         notes=req.notes,
+        background_tasks=background_tasks,
     )
 
 
@@ -41,7 +46,11 @@ def food_lookup(req: GateLookupRequest, staff: dict = Depends(require_roles("FOO
 
 
 @router.post("/food/validate")
-def food_validate(req: FoodValidateRequest, staff: dict = Depends(require_roles("FOOD_STAFF", "EVENT_MANAGER", "ADMIN"))):
+def food_validate(
+    req: FoodValidateRequest,
+    background_tasks: BackgroundTasks,
+    staff: dict = Depends(require_roles("FOOD_STAFF", "EVENT_MANAGER", "ADMIN")),
+):
     role = "FOOD_STAFF" if "FOOD_STAFF" in staff["roles"] else "EVENT_MANAGER"
     require_event_assignment(staff, req.event_id, role)
     return validate_food_claim(
@@ -52,4 +61,5 @@ def food_validate(req: FoodValidateRequest, staff: dict = Depends(require_roles(
         method=req.method,
         counter=req.counter or "Main Counter",
         notes=req.notes,
+        background_tasks=background_tasks,
     )

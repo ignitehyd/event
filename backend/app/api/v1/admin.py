@@ -27,6 +27,7 @@ from app.services.admin_service import (
     create_staff_account,
     export_bookings_csv,
     export_food_checkins_csv,
+    get_admin_settings,
     get_finance_report,
     get_dashboard_metrics,
     list_attendee_report,
@@ -141,6 +142,11 @@ def list_pricing(
 @router.patch("/pricing/{phase_id}")
 def patch_pricing(phase_id: str, req: UpdatePricingPhaseRequest, staff: dict = Depends(require_roles("SUPER_ADMIN"))):
     return update_pricing_phase(phase_id, req, actor_id=staff["id"])
+
+
+@router.get("/settings")
+def read_admin_settings(staff: dict = Depends(require_roles("EVENT_MANAGER", "ADMIN"))):
+    return get_admin_settings()
 
 
 @router.put("/settings/early-bird")
@@ -455,14 +461,32 @@ def get_event_staff(
 
 @router.get("/staff")
 def list_staff(staff: dict = Depends(require_roles("ADMIN"))):
-    profiles = db.fetch_all("SELECT id, email, full_name, phone, is_active, created_at FROM staff_profiles ORDER BY created_at DESC")
-    for p in profiles:
-        r = db.fetch_all(
-            "SELECT r.name FROM roles r JOIN user_roles ur ON ur.role_id = r.id WHERE ur.user_id = %s",
-            (p["id"],),
-        )
-        p["roles"] = [x["name"] for x in r]
-    return {"staff": profiles}
+    rows = db.fetch_all(
+        """
+        SELECT sp.id, sp.email, sp.full_name, sp.phone, sp.is_active, sp.created_at,
+               r.name AS role_name
+        FROM staff_profiles sp
+        LEFT JOIN user_roles ur ON ur.user_id = sp.id
+        LEFT JOIN roles r ON r.id = ur.role_id
+        ORDER BY sp.created_at DESC
+        """
+    )
+    by_id: dict[str, dict] = {}
+    for row in rows:
+        uid = row["id"]
+        if uid not in by_id:
+            by_id[uid] = {
+                "id": uid,
+                "email": row["email"],
+                "full_name": row["full_name"],
+                "phone": row["phone"],
+                "is_active": row["is_active"],
+                "created_at": row["created_at"],
+                "roles": [],
+            }
+        if row.get("role_name") and row["role_name"] not in by_id[uid]["roles"]:
+            by_id[uid]["roles"].append(row["role_name"])
+    return {"staff": list(by_id.values())}
 
 
 @router.post("/staff")

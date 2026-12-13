@@ -100,14 +100,14 @@ def queue_and_send_ticket_email(booking: Dict[str, Any], ticket: Dict[str, Any],
     return outbox_id
 
 
-def queue_and_send_validation_email(
+def prepare_validation_email(
     ticket_id: str,
     validation_type: str,
     quantity: int,
     method: str,
     location: str,
     validated_at: Optional[str] = None,
-) -> None:
+) -> Dict[str, str]:
     record = db.fetch_one(
         """
         SELECT b.id AS booking_id, b.buyer_name, b.buyer_email, b.booking_ref,
@@ -162,8 +162,17 @@ def queue_and_send_validation_email(
         """,
         (outbox_id, record["booking_id"], record["buyer_email"], template, subject, payload),
     )
+    return {
+        "outbox_id": outbox_id,
+        "recipient": record["buyer_email"],
+        "subject": subject,
+        "html": html,
+    }
+
+
+def deliver_outbox_email(outbox_id: str, recipient: str, subject: str, html: str) -> None:
     try:
-        _send_smtp(record["buyer_email"], subject, html)
+        _send_smtp(recipient, subject, html)
         db.execute(
             "UPDATE email_outbox SET status = 'SENT', sent_at = %s, attempts = attempts + 1 WHERE id = %s",
             (now_iso(), outbox_id),
@@ -173,3 +182,27 @@ def queue_and_send_validation_email(
             "UPDATE email_outbox SET status = 'FAILED', last_error = %s, attempts = attempts + 1 WHERE id = %s",
             (str(exc), outbox_id),
         )
+
+
+def queue_and_send_validation_email(
+    ticket_id: str,
+    validation_type: str,
+    quantity: int,
+    method: str,
+    location: str,
+    validated_at: Optional[str] = None,
+) -> None:
+    prepared = prepare_validation_email(
+        ticket_id=ticket_id,
+        validation_type=validation_type,
+        quantity=quantity,
+        method=method,
+        location=location,
+        validated_at=validated_at,
+    )
+    deliver_outbox_email(
+        prepared["outbox_id"],
+        prepared["recipient"],
+        prepared["subject"],
+        prepared["html"],
+    )

@@ -1,10 +1,15 @@
 import hmac
 import uuid
 from typing import Any, Dict, Optional
-from fastapi import HTTPException, status
+from fastapi import BackgroundTasks, HTTPException, status
 
 from app.db import db
-from app.services.email_service import queue_and_send_validation_email
+from app.services.email_service import (
+    deliver_outbox_email,
+    prepare_validation_email,
+    queue_and_send_validation_email,
+)
+from app.services.pricing_service import invalidate_event_catalog_cache
 from app.utils.security import generate_ticket_code, now_iso, sha256_hex, sign_qr_token, verify_qr_token
 
 
@@ -70,6 +75,7 @@ def issue_master_ticket_for_booking(booking_id: str) -> Dict[str, Any]:
             "UPDATE tier_pricing_phases SET sold_count = sold_count + %s WHERE id = %s",
             (int(i["quantity"]), i["pricing_phase_id"]),
         )
+    invalidate_event_catalog_cache()
 
     return db.fetch_one("SELECT * FROM tickets WHERE id = %s", (ticket_id,))
 
@@ -124,7 +130,7 @@ def get_ticket_for_guest(ticket_id: str, guest_token: Optional[str]) -> Dict[str
     return ticket
 
 
-def lookup_gate_ticket(event_id: str, qr_token: Optional[str] = None, ticket_code: Optional[str] = None) -> Dict[str, Any]:
+def _lookup_paid_ticket(event_id: str, qr_token: Optional[str] = None, ticket_code: Optional[str] = None) -> Dict[str, Any]:
     if qr_token:
         claims = verify_qr_token(qr_token)
         if not claims:
@@ -161,11 +167,21 @@ def lookup_gate_ticket(event_id: str, qr_token: Optional[str] = None, ticket_cod
         "admits_total": int(ticket["admits_total"]),
         "admits_used": int(ticket["admits_used"]),
         "admits_remaining": remaining,
+        "food_claimed": int(ticket.get("food_claimed", 0)),
         "buyer_name": booking["buyer_name"] if booking else "",
         "buyer_phone": booking["buyer_phone"] if booking else "",
         "booking_ref": booking["booking_ref"] if booking else "",
         "items": items,
     }
+
+
+def lookup_gate_ticket(event_id: str, qr_token: Optional[str] = None, ticket_code: Optional[str] = None) -> Dict[str, Any]:
+    event = db.fetch_one("SELECT gate_validation_enabled FROM events WHERE id = %s", (event_id,))
+    if not event:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found.")
+    if not event.get("gate_validation_enabled", True):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Gate validation is disabled for this event.")
+    return _lookup_paid_ticket(event_id, qr_token=qr_token, ticket_code=ticket_code)
 
 
 def lookup_food_ticket(event_id: str, qr_token: Optional[str] = None, ticket_code: Optional[str] = None) -> Dict[str, Any]:
@@ -175,9 +191,7 @@ def lookup_food_ticket(event_id: str, qr_token: Optional[str] = None, ticket_cod
     if not event["food_validation_enabled"]:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Food redemption is disabled for this event.")
 
-    lookup = lookup_gate_ticket(event_id, qr_token=qr_token, ticket_code=ticket_code)
-    ticket = db.fetch_one("SELECT food_claimed FROM tickets WHERE id = %s", (lookup["ticket_id"],))
-    lookup["food_claimed"] = int(ticket["food_claimed"])
+    lookup = _lookup_paid_ticket(event_id, qr_token=qr_token, ticket_code=ticket_code)
     lookup["food_remaining"] = max(0, lookup["admits_total"] - lookup["food_claimed"])
     return lookup
 
@@ -190,6 +204,7 @@ def validate_food_claim(
     method: str,
     counter: str = "Main Counter",
     notes: Optional[str] = None,
+    background_tasks: Optional[BackgroundTasks] = None,
 ) -> Dict[str, Any]:
     with db.connection() as conn:
         if db.use_sqlite:
@@ -256,7 +271,17 @@ def validate_food_claim(
         "food_claimed": new_claimed,
         "food_remaining": int(ticket["admits_total"]) - new_claimed,
     }
-    queue_and_send_validation_email(ticket_id, "FOOD", quantity, method, counter)
+    if background_tasks is not None:
+        prepared = prepare_validation_email(ticket_id, "FOOD", quantity, method, counter)
+        background_tasks.add_task(
+            deliver_outbox_email,
+            prepared["outbox_id"],
+            prepared["recipient"],
+            prepared["subject"],
+            prepared["html"],
+        )
+    else:
+        queue_and_send_validation_email(ticket_id, "FOOD", quantity, method, counter)
     return result
 
 
@@ -268,20 +293,36 @@ def validate_gate_entry(
     method: str,
     gate_location: str = "Main Gate",
     notes: Optional[str] = None,
+    background_tasks: Optional[BackgroundTasks] = None,
 ) -> Dict[str, Any]:
     """
     Atomically validates `headcount_entered` people out of `admits_total` for a Master QR pass.
     Supports full group entry or partial staggered arrivals.
     """
     with db.connection() as conn:
+        if db.use_sqlite:
+            conn.execute("BEGIN IMMEDIATE")
+
         cur = conn.cursor()
-        q_select = db._adapt_sql("SELECT * FROM tickets WHERE id = %s AND event_id = %s")
-        cur.execute(q_select, (ticket_id, event_id))
+        q_select = """
+            SELECT t.*, e.gate_validation_enabled, b.status AS booking_status
+            FROM tickets t
+            JOIN events e ON e.id = t.event_id
+            JOIN bookings b ON b.id = t.booking_id
+            WHERE t.id = %s AND t.event_id = %s
+        """
+        if not db.use_sqlite:
+            q_select += " FOR UPDATE"
+        cur.execute(db._adapt_sql(q_select), (ticket_id, event_id))
         row = cur.fetchone()
         if not row:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found for this event.")
         ticket = dict(row)
 
+        if not ticket.get("gate_validation_enabled", True):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Gate validation is disabled for this event.")
+        if ticket["booking_status"] not in ("PAID", "OFFLINE_PAID"):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This booking has not been paid.")
         if ticket["status"] == "CANCELLED":
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This ticket has been cancelled.")
 
@@ -331,5 +372,15 @@ def validate_gate_entry(
         "admits_remaining": admits_total - new_used,
         "status": new_status,
     }
-    queue_and_send_validation_email(ticket_id, "GATE", headcount_entered, method, gate_location)
+    if background_tasks is not None:
+        prepared = prepare_validation_email(ticket_id, "GATE", headcount_entered, method, gate_location)
+        background_tasks.add_task(
+            deliver_outbox_email,
+            prepared["outbox_id"],
+            prepared["recipient"],
+            prepared["subject"],
+            prepared["html"],
+        )
+    else:
+        queue_and_send_validation_email(ticket_id, "GATE", headcount_entered, method, gate_location)
     return result

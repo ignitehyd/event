@@ -26,6 +26,7 @@ from app.schemas.admin import (
     ReverseSettlementRequest,
 )
 from app.services.email_service import queue_and_send_ticket_email
+from app.services.pricing_service import get_system_setting, invalidate_event_catalog_cache
 from app.services.ticket_service import issue_master_ticket_for_booking
 from app.utils.security import now_iso, sha256_hex
 
@@ -66,6 +67,7 @@ def update_pricing_phase(phase_id: str, req: UpdatePricingPhaseRequest, actor_id
         """,
         (str(uuid.uuid4()), phase_id, actor_id, phase["price"], new_price, old_enabled_val, enabled_val, req.reason),
     )
+    invalidate_event_catalog_cache()
     return db.fetch_one("SELECT * FROM tier_pricing_phases WHERE id = %s", (phase_id,))
 
 
@@ -79,6 +81,7 @@ def set_early_bird_global(req: EarlyBirdGlobalRequest, actor_id: str) -> Dict[st
         """,
         (val, actor_id, now_iso()),
     )
+    invalidate_event_catalog_cache()
     return {"enabled": req.enabled, "require_access_code": req.require_access_code}
 
 
@@ -92,7 +95,15 @@ def set_convenience_fee(req: ConvenienceFeeRequest, actor_id: str) -> Dict[str, 
         """,
         (val, actor_id, now_iso()),
     )
+    invalidate_event_catalog_cache()
     return {"enabled": req.enabled, "type": req.type, "value": req.value}
+
+
+def get_admin_settings() -> Dict[str, Any]:
+    return {
+        "early_bird_global": get_system_setting("early_bird_global", {"enabled": True, "require_access_code": False}),
+        "convenience_fee": get_system_setting("convenience_fee", {"enabled": True, "type": "PERCENTAGE", "value": 2.5}),
+    }
 
 
 def set_event_setup_confirmation(req: EventSetupConfirmationRequest, event_id: str, actor_id: str) -> Dict[str, Any]:
@@ -113,6 +124,7 @@ def set_event_setup_confirmation(req: EventSetupConfirmationRequest, event_id: s
             ),
             (str(uuid.uuid4()), actor_id, event_id, json.dumps({"confirmed": req.confirmed})),
         )
+    invalidate_event_catalog_cache()
     return {"event_id": event_id, "confirmed": req.confirmed}
 
 
@@ -310,49 +322,30 @@ def update_event(event_id: str, req: UpdateEventRequest, actor_id: str) -> Dict[
             ),
             (str(uuid.uuid4()), actor_id, event_id, json.dumps({"confirmed": False, "reason": "EVENT_DETAILS_UPDATED"})),
         )
+    invalidate_event_catalog_cache()
     return db.fetch_one("SELECT * FROM events WHERE id = %s", (event_id,))
 
 
 def get_dashboard_metrics(event_id: Optional[str] = None) -> Dict[str, Any]:
-    where = "WHERE status IN ('PAID', 'OFFLINE_PAID')"
-    params: tuple = ()
-    if event_id:
-        where += " AND event_id = %s"
-        params = (event_id,)
+    b_event_cond = "AND event_id = %s" if event_id else ""
+    pr_event_cond = "AND b.event_id = %s" if event_id else ""
+    t_event_cond = "WHERE event_id = %s" if event_id else ""
+    scalar_params = (event_id,) * 9 if event_id else ()
 
-    rev = db.fetch_one(f"SELECT COUNT(*) AS paid_bookings, COALESCE(SUM(total_amount), 0) AS total_revenue FROM bookings {where}", params)
-    review_where = "WHERE p.status = 'PAID_REVIEW'"
-    review_params: tuple = ()
-    if event_id:
-        review_where += " AND b.event_id = %s"
-        review_params = (event_id,)
-    payment_review = db.fetch_one(
+    summary = db.fetch_one(
         f"""
-        SELECT COUNT(*) AS payment_review_count
-        FROM payments p
-        JOIN bookings b ON b.id = p.booking_id
-        {review_where}
+        SELECT
+            (SELECT COUNT(*) FROM bookings WHERE status IN ('PAID', 'OFFLINE_PAID') {b_event_cond}) AS paid_bookings,
+            (SELECT COALESCE(SUM(total_amount), 0) FROM bookings WHERE status IN ('PAID', 'OFFLINE_PAID') {b_event_cond}) AS total_revenue,
+            (SELECT COUNT(*) FROM bookings WHERE status = 'OFFLINE_PAID' {b_event_cond}) AS offline_bookings,
+            (SELECT COALESCE(SUM(total_amount), 0) FROM bookings WHERE status = 'OFFLINE_PAID' {b_event_cond}) AS offline_revenue,
+            (SELECT COUNT(*) FROM payments p JOIN bookings b ON b.id = p.booking_id WHERE p.status = 'PAID_REVIEW' {pr_event_cond}) AS payment_review_count,
+            (SELECT COUNT(*) FROM tickets {t_event_cond}) AS total_passes,
+            (SELECT COALESCE(SUM(admits_total), 0) FROM tickets {t_event_cond}) AS total_admits_sold,
+            (SELECT COALESCE(SUM(admits_used), 0) FROM tickets {t_event_cond}) AS total_checked_in,
+            (SELECT COALESCE(SUM(quantity), 0) FROM food_checkins {t_event_cond}) AS total_food_claimed
         """,
-        review_params,
-    )
-    offline_where = "WHERE status = 'OFFLINE_PAID'"
-    offline_params: tuple = ()
-    if event_id:
-        offline_where += " AND event_id = %s"
-        offline_params = (event_id,)
-    offline = db.fetch_one(
-        f"SELECT COUNT(*) AS offline_bookings, COALESCE(SUM(total_amount), 0) AS offline_revenue FROM bookings {offline_where}",
-        offline_params,
-    )
-    t_where = "WHERE event_id = %s" if event_id else ""
-    tickets = db.fetch_one(
-        f"SELECT COUNT(*) AS total_passes, COALESCE(SUM(admits_total), 0) AS total_admits_sold, COALESCE(SUM(admits_used), 0) AS total_checked_in, COALESCE(SUM(food_claimed), 0) AS total_food_claimed FROM tickets {t_where}",
-        params,
-    )
-    food_where = "WHERE event_id = %s" if event_id else ""
-    food = db.fetch_one(
-        f"SELECT COALESCE(SUM(quantity), 0) AS total_food_claimed FROM food_checkins {food_where}",
-        params,
+        scalar_params,
     )
     tier_breakdown = db.fetch_all(
         """
@@ -371,15 +364,15 @@ def get_dashboard_metrics(event_id: Optional[str] = None) -> Dict[str, Any]:
         (event_id,) if event_id else (),
     )
     return {
-        "paid_bookings": int(rev["paid_bookings"] or 0),
-        "payment_review_count": int(payment_review["payment_review_count"] or 0),
-        "total_revenue": float(rev["total_revenue"] or 0.0),
-        "offline_bookings": int(offline["offline_bookings"] or 0),
-        "offline_revenue": float(offline["offline_revenue"] or 0.0),
-        "total_passes": int(tickets["total_passes"] or 0),
-        "total_admits_sold": int(tickets["total_admits_sold"] or 0),
-        "total_checked_in": int(tickets["total_checked_in"] or 0),
-        "total_food_claimed": int(food["total_food_claimed"] or 0),
+        "paid_bookings": int(summary["paid_bookings"] or 0),
+        "payment_review_count": int(summary["payment_review_count"] or 0),
+        "total_revenue": float(summary["total_revenue"] or 0.0),
+        "offline_bookings": int(summary["offline_bookings"] or 0),
+        "offline_revenue": float(summary["offline_revenue"] or 0.0),
+        "total_passes": int(summary["total_passes"] or 0),
+        "total_admits_sold": int(summary["total_admits_sold"] or 0),
+        "total_checked_in": int(summary["total_checked_in"] or 0),
+        "total_food_claimed": int(summary["total_food_claimed"] or 0),
         "tier_breakdown": tier_breakdown,
     }
 

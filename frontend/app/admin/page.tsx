@@ -268,12 +268,14 @@ export default function AdminDashboardPage() {
       food_validation_enabled: event.food_validation_enabled,
       status: event.status,
     });
-    const [m, p] = await Promise.all([
+    const [m, p, s] = await Promise.all([
       apiFetch<DashboardMetrics>(`/admin/dashboard?event_id=${encodeURIComponent(event.id)}`, {}, accessToken),
       apiFetch<{ pricing_phases: PricingRow[] }>(`/admin/pricing?event_id=${encodeURIComponent(event.id)}`, {}, accessToken),
+      apiFetch<{ early_bird_global?: { enabled: boolean } }>("/admin/settings", {}, accessToken),
     ]);
     setMetrics(m);
     setPricing(p.pricing_phases);
+    setEarlyBirdGlobal(Boolean(s.early_bird_global?.enabled ?? true));
     const edits: Record<string, string> = {};
     for (const row of p.pricing_phases) {
       edits[row.id] = String(row.price);
@@ -317,6 +319,11 @@ export default function AdminDashboardPage() {
   }, []);
 
   useEffect(() => {
+    const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (session?.access_token) {
+        setToken(session.access_token);
+      }
+    });
     supabase.auth.getSession().then(async ({ data }) => {
       const accessToken = data.session?.access_token;
       if (!accessToken) {
@@ -347,6 +354,9 @@ export default function AdminDashboardPage() {
         setLoading(false);
       }
     });
+    return () => {
+      authListener.subscription.unsubscribe();
+    };
   }, [router, loadData]);
 
   const isSuperAdmin = roles.includes("SUPER_ADMIN");

@@ -38,6 +38,7 @@ export default function FoodScannerPage() {
   const [cameraActive, setCameraActive] = useState(false);
   const [ticket, setTicket] = useState<FoodTicket | null>(null);
   const [quantity, setQuantity] = useState(1);
+  const [scanMethod, setScanMethod] = useState<"QR" | "MANUAL">("MANUAL");
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [counter, setCounter] = useState("Main Counter");
   const [validating, setValidating] = useState(false);
@@ -48,6 +49,11 @@ export default function FoodScannerPage() {
 
   useEffect(() => {
     let active = true;
+    const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (active && session?.access_token) {
+        setToken(session.access_token);
+      }
+    });
     const load = async () => {
       const { data } = await supabase.auth.getSession();
       const accessToken = data.session?.access_token;
@@ -78,6 +84,7 @@ export default function FoodScannerPage() {
     void load();
     return () => {
       active = false;
+      authListener.subscription.unsubscribe();
       if (scanner.current?.isScanning) void scanner.current.stop();
     };
   }, [router]);
@@ -95,11 +102,16 @@ export default function FoodScannerPage() {
         token
       );
       setTicket(result);
+      setScanMethod(method);
       setQuantity(Math.min(1, result.food_remaining));
       setManualCode(method === "MANUAL" ? result.ticket_code : "");
       setLastLatencyMs(Math.round(performance.now() - startedAt));
     } catch (err) {
-      setMessage({ ok: false, text: err instanceof Error ? err.message : "Ticket lookup failed." });
+      const text = err instanceof Error ? err.message : "Ticket lookup failed.";
+      if (soundEnabled) {
+        playFeedbackSound(text.toLowerCase().includes("already") ? "already_used" : "invalid");
+      }
+      setMessage({ ok: false, text });
     } finally {
       setValidating(false);
     }
@@ -154,7 +166,7 @@ export default function FoodScannerPage() {
             event_id: eventId,
             ticket_id: ticket.ticket_id,
             quantity,
-            method: manualCode ? "MANUAL" : "QR",
+            method: scanMethod,
             counter,
           }),
         },
@@ -168,7 +180,11 @@ export default function FoodScannerPage() {
       setTicket(null);
       setManualCode("");
     } catch (err) {
-      setMessage({ ok: false, text: err instanceof Error ? err.message : "Food validation failed." });
+      const text = err instanceof Error ? err.message : "Food validation failed.";
+      if (soundEnabled) {
+        playFeedbackSound(text.toLowerCase().includes("already") || text.toLowerCase().includes("eligible") ? "already_used" : "invalid");
+      }
+      setMessage({ ok: false, text });
     } finally {
       setValidating(false);
     }
