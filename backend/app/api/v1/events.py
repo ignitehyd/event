@@ -6,6 +6,7 @@ from app.db import db
 from app.services.pricing_service import (
     get_cached_event_catalog,
     resolve_active_pricing_phase_from_rows,
+    resolve_venue_contact,
     set_cached_event_catalog,
 )
 
@@ -14,11 +15,12 @@ router = APIRouter(prefix="/events", tags=["Events"])
 
 def _build_event_catalog(event: dict, access_code: Optional[str] = None, conn: Any = None) -> dict:
     active_filter = 1 if db.use_sqlite else True
+    venue_key = f"venue_contact:{event['id']}"
     if conn is not None:
         setting_rows = db.query_all(
             conn,
-            "SELECT key, value FROM system_settings WHERE key IN (%s, %s)",
-            ("early_bird_global", "convenience_fee"),
+            "SELECT key, value FROM system_settings WHERE key IN (%s, %s, %s, %s)",
+            ("early_bird_global", "convenience_fee", "venue_contact", venue_key),
         )
         catalog_rows = db.query_all(
             conn,
@@ -41,8 +43,8 @@ def _build_event_catalog(event: dict, access_code: Optional[str] = None, conn: A
         with db.read_connection() as read_conn:
             setting_rows = db.query_all(
                 read_conn,
-                "SELECT key, value FROM system_settings WHERE key IN (%s, %s)",
-                ("early_bird_global", "convenience_fee"),
+                "SELECT key, value FROM system_settings WHERE key IN (%s, %s, %s, %s)",
+                ("early_bird_global", "convenience_fee", "venue_contact", venue_key),
             )
             catalog_rows = db.query_all(
                 read_conn,
@@ -67,6 +69,7 @@ def _build_event_catalog(event: dict, access_code: Optional[str] = None, conn: A
         settings_by_key[row["key"]] = json.loads(value) if isinstance(value, str) else value
     global_eb = settings_by_key.get("early_bird_global", {"enabled": True, "require_access_code": False})
     conv_fee = settings_by_key.get("convenience_fee", {"enabled": True, "type": "PERCENTAGE", "value": 2.5})
+    venue_contact = resolve_venue_contact(settings_by_key, event["id"])
 
     categories_map: Dict[str, Dict[str, Any]] = {}
     tiers_map: Dict[str, Dict[str, Any]] = {}
@@ -169,6 +172,7 @@ def _build_event_catalog(event: dict, access_code: Optional[str] = None, conn: A
         "event_setup_confirmed": bool(event.get("setup_confirmed", False)),
         "early_bird_global": global_eb,
         "convenience_fee": conv_fee,
+        "venue_contact": venue_contact,
         "categories": result_cats,
     }
 

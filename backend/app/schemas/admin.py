@@ -98,3 +98,16 @@ class ConvenienceFeeRequest(BaseModel):
     enabled: bool
     type: str = Field(..., pattern="^(PERCENTAGE|FLAT)$")
     value: float = Field(..., ge=0)
+
+
+class VenueContactUpdateRequest(BaseModel):
+    venue: str = Field(..., min_length=2, max_length=255)
+    venue_address: str = Field(default="", max_length=500)
+    hosted_by: str = Field(default="IGNITE.HYD", max_length=160)
+    contact_phone: str = Field(default="", max_length=40)
+    contact_email: str = Field(default="", max_length=160)
+    schedule_label: str = Field(default="", max_length=160)
+    map_query: str = Field(default="", max_length=300)
+    latitude: str = Field(default="", max_length=40)
+    longitude: str = Field(default="", max_length=40)
+    google_maps_url: str = Field(default="", max_length=500)

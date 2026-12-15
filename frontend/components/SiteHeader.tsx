@@ -2,21 +2,13 @@
 
 import Image from "next/image";
 import Link from "next/link";
-import { motion, useReducedMotion } from "motion/react";
 import { LifeBuoy, Sparkles, Ticket } from "lucide-react";
 
 export function SiteHeader() {
-  const prefersReducedMotion = useReducedMotion();
-
   return (
-    <motion.header
-      initial={prefersReducedMotion ? false : { y: -24, opacity: 0 }}
-      animate={{ y: 0, opacity: 1 }}
-      transition={{ duration: prefersReducedMotion ? 0 : 0.5, ease: "easeOut" }}
-      className="site-header no-print"
-    >
-      <div className="site-header-inner">
-        <Link href="/" className="brand-lockup rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500">
+    <header className="site-header no-print">
+      <div className="site-header-inner !w-full !max-w-[1240px] !gap-3 !px-4 sm:!gap-6 sm:!px-6">
+        <Link href="/" className="brand-lockup !min-w-0 !gap-2.5 sm:!gap-3 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500">
           <Image
             src="/images/ignite-hyd-logo.jpg"
             alt=""
@@ -24,13 +16,13 @@ export function SiteHeader() {
             height={40}
             sizes="40px"
             priority
-            className="h-10 w-10 rounded-full border border-amber-700 object-cover shadow-sm transition-transform duration-300 group-hover:scale-105"
+            className="h-9 w-9 shrink-0 rounded-full border border-amber-700 object-cover shadow-sm sm:h-10 sm:w-10"
           />
           <div className="min-w-0">
-            <div className="flex items-center gap-1.5 text-sm font-extrabold tracking-[0.14em] text-slate-950">
-              IGNITE.HYD <Sparkles aria-hidden="true" className="h-3.5 w-3.5 text-amber-700" />
+            <div className="flex items-center gap-1.5 text-sm font-extrabold tracking-[0.12em] text-slate-950 sm:tracking-[0.14em]">
+              IGNITE.HYD <Sparkles aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-amber-700" />
             </div>
-            <p className="brand-subtitle text-[10px] font-medium text-slate-500">
+            <p className="brand-subtitle truncate text-[10px] font-medium text-slate-500">
               Hyderabad · New Year&apos;s Eve
             </p>
           </div>
@@ -43,6 +35,9 @@ export function SiteHeader() {
           <Link href="/#tickets" className="site-nav-link" data-active="false">
             Passes
           </Link>
+          <Link href="/#venue" className="site-nav-link" data-active="false">
+            Venue &amp; Map
+          </Link>
           <Link href="/support" className="site-nav-link" data-active="false">
             Support &amp; FAQs
           </Link>
@@ -51,19 +46,19 @@ export function SiteHeader() {
           </Link>
         </nav>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           <Link
             href="/support"
             aria-label="Support and FAQs"
-            className="inline-flex min-h-10 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-[10px] font-bold text-slate-800 shadow-xs transition hover:border-amber-500 hover:text-amber-700 sm:px-3.5 sm:text-xs"
+            className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 text-[11px] font-bold text-slate-800 shadow-xs transition hover:border-amber-500 hover:text-amber-700 sm:min-h-10 sm:px-3.5 sm:text-xs"
           >
             <LifeBuoy aria-hidden="true" className="h-3.5 w-3.5 text-amber-600" />
-            <span>Support</span>
+            <span className="hidden sm:inline">Support</span>
           </Link>
           <Link
             href="/#tickets"
             aria-label="Choose ticket passes"
-            className="button-primary button-accent ignite-header-cta !min-h-10 !px-3 !text-[10px] sm:!px-4 sm:!text-xs"
+            className="button-primary button-accent ignite-header-cta !min-h-9 !px-3 !text-[11px] sm:!min-h-10 sm:!px-4 sm:!text-xs"
           >
             <Ticket aria-hidden="true" className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Choose passes</span>
@@ -71,6 +66,6 @@ export function SiteHeader() {
           </Link>
         </div>
       </div>
-    </motion.header>
+    </header>
   );
 }

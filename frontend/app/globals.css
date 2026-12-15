@@ -148,6 +148,140 @@ textarea {
   }
 }
 
+.hero-ambient-glow {
+  background:
+    radial-gradient(circle at 52% 24%, rgba(229, 184, 75, 0.08) 0%, rgba(255, 127, 0, 0.03) 34%, transparent 64%),
+    radial-gradient(circle at 75% 58%, rgba(229, 184, 75, 0.07) 0%, transparent 45%);
+}
+
+.showcase-card-glow {
+  box-shadow: 0 0 64px -16px rgba(229, 184, 75, 0.14);
+}
+
+@keyframes book-breathe {
+  0%, 100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.035);
+  }
+}
+
+@keyframes book-bloom-ring {
+  0% {
+    transform: scale(1);
+    opacity: 0.72;
+  }
+  70%, 100% {
+    transform: scale(1.18, 1.48);
+    opacity: 0;
+  }
+}
+
+@keyframes book-bloom-halo {
+  0% {
+    transform: scale(1);
+    opacity: 0.45;
+  }
+  85%, 100% {
+    transform: scale(1.26, 1.66);
+    opacity: 0;
+  }
+}
+
+.btn-book-bloom {
+  position: relative;
+  z-index: 1;
+  animation: book-breathe 2.4s ease-in-out infinite;
+  box-shadow: 0 0 22px -4px rgba(255, 127, 0, 0.45);
+}
+
+.btn-book-bloom::before,
+.btn-book-bloom::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  pointer-events: none;
+  z-index: -1;
+}
+
+.btn-book-bloom::before {
+  border: 1.5px solid rgba(255, 184, 48, 0.75);
+  box-shadow: 0 0 20px rgba(255, 184, 48, 0.55), 0 0 36px rgba(255, 127, 0, 0.35);
+  animation: book-bloom-ring 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.btn-book-bloom::after {
+  background: radial-gradient(ellipse at center, rgba(255, 184, 48, 0.38) 0%, rgba(255, 127, 0, 0.22) 55%, transparent 80%);
+  animation: book-bloom-halo 2.4s cubic-bezier(0.22, 1, 0.36, 1) 0.45s infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn-book-bloom,
+  .btn-book-bloom::before,
+  .btn-book-bloom::after {
+    animation: none;
+  }
+}
+
+@keyframes promo-marquee-scroll {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+@keyframes promo-star-twinkle {
+  0%, 100% {
+    opacity: 0.55;
+    transform: scale(0.88);
+    text-shadow: 0 0 6px rgba(255, 184, 48, 0.45);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.16);
+    text-shadow: 0 0 12px rgba(255, 184, 48, 0.9), 0 0 20px rgba(255, 127, 0, 0.5);
+  }
+}
+
+.promo-marquee-track {
+  animation: promo-marquee-scroll 34s linear infinite;
+  will-change: transform;
+}
+
+.promo-marquee-shell:hover .promo-marquee-track,
+.promo-marquee-shell:focus-within .promo-marquee-track {
+  animation-play-state: paused;
+}
+
+.promo-marquee-star {
+  display: inline-block;
+  animation: promo-star-twinkle 2.2s ease-in-out infinite;
+}
+
+.promo-marquee-cta {
+  box-shadow: 0 0 14px -2px rgba(255, 184, 48, 0.42), inset 0 0 10px rgba(255, 127, 0, 0.16);
+  text-shadow: 0 0 12px rgba(255, 184, 48, 0.78), 0 0 22px rgba(255, 127, 0, 0.45);
+}
+
+.promo-marquee-text-gold {
+  text-shadow: 0 0 10px rgba(229, 184, 75, 0.32);
+}
+
+.promo-marquee-text-orange {
+  text-shadow: 0 0 10px rgba(255, 127, 0, 0.36);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .promo-marquee-track,
+  .promo-marquee-star {
+    animation: none;
+  }
+}
+
 .site-header {
   position: sticky;
   top: 0;
@@ -674,7 +808,8 @@ body {
 }
 
 .ignite-public .bg-zinc-950,
-.staff-theme .bg-zinc-950 {
+.staff-theme .bg-zinc-950,
+.staff-theme [class*="bg-zinc-950/"] {
   background-color: var(--paper-bright);
 }
 
@@ -1047,6 +1182,11 @@ body {
   color: var(--forest);
 }
 
+.staff-theme .text-rose-300,
+.staff-theme .text-rose-400 {
+  color: #a94635;
+}
+
 .staff-theme [role="alert"] {
   border-radius: 5px;
 }
@@ -1072,19 +1212,26 @@ body {
 }
 
 .staff-theme .bg-red-500\/10,
-.staff-theme .bg-red-500\/15 {
+.staff-theme .bg-red-500\/15,
+.staff-theme [class*="bg-rose-500/"] {
   background-color: #fff0ed;
 }
 
 .staff-theme .bg-emerald-500\/10,
-.staff-theme .bg-emerald-500\/15 {
+.staff-theme .bg-emerald-500\/15,
+.staff-theme .bg-emerald-500\/20 {
   background-color: #e8f2ed;
 }
 
 .staff-theme .bg-amber-500\/10,
 .staff-theme .bg-amber-500\/15,
+.staff-theme .bg-amber-500\/20,
 .staff-theme .bg-orange-500\/10 {
   background-color: #fbf3dc;
+}
+
+.staff-theme .hover\:bg-amber-500\/25:hover {
+  background-color: #f4e5b7;
 }
 
 .staff-theme .bg-teal-500\/10,

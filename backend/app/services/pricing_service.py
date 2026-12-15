@@ -36,6 +36,34 @@ def invalidate_event_catalog_cache() -> None:
         _CATALOG_CACHE.clear()
 
 
+DEFAULT_VENUE_CONTACT: Dict[str, str] = {
+    "hosted_by": "IGNITE.HYD × EESAREKKADA",
+    "contact_phone": "+91 63052 77053",
+    "contact_email": "contact@ignitehyd.in",
+    "schedule_label": "",
+    "map_query": "",
+    "latitude": "",
+    "longitude": "",
+    "google_maps_url": "",
+}
+
+
+def resolve_venue_contact(settings_by_key: Dict[str, Any], event_id: str) -> Dict[str, str]:
+    merged = dict(DEFAULT_VENUE_CONTACT)
+    for key in ("venue_contact", f"venue_contact:{event_id}"):
+        raw = settings_by_key.get(key)
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                raw = None
+        if isinstance(raw, dict):
+            for field in DEFAULT_VENUE_CONTACT:
+                if field in raw and raw[field] is not None:
+                    merged[field] = str(raw[field])
+    return merged
+
+
 def get_system_setting(key: str, default: Dict[str, Any]) -> Dict[str, Any]:
     row = db.fetch_one("SELECT value FROM system_settings WHERE key = %s", (key,))
     if not row:

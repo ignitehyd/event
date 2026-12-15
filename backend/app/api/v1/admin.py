@@ -18,10 +18,12 @@ from app.schemas.admin import (
     UpdateEventRequest,
     UpdateStaffRolesRequest,
     ReverseSettlementRequest,
+    VenueContactUpdateRequest,
 )
 from app.services.admin_service import (
     assign_event_managers,
     assign_event_staff,
+    attach_booking_tiers,
     create_event,
     create_settlement,
     create_staff_account,
@@ -42,6 +44,7 @@ from app.services.admin_service import (
     set_early_bird_global,
     set_event_setup_confirmation,
     update_event,
+    update_event_venue_contact,
     update_pricing_phase,
     update_staff_roles,
 )
@@ -159,6 +162,15 @@ def patch_event(
     return update_event(event_id, req, actor_id=staff["id"])
 
 
+@router.put("/events/{event_id}/venue-contact")
+def put_event_venue_contact(
+    event_id: str,
+    req: VenueContactUpdateRequest,
+    staff: dict = Depends(require_roles("ADMIN")),
+):
+    return update_event_venue_contact(event_id, req, actor_id=staff["id"])
+
+
 @router.put("/settings/convenience-fee")
 def put_convenience_fee(req: ConvenienceFeeRequest, staff: dict = Depends(require_roles("SUPER_ADMIN"))):
     return set_convenience_fee(req, actor_id=staff["id"])
@@ -185,6 +197,7 @@ def list_bookings(
     for r in rows:
         r.pop("guest_token_hash", None)
         r.pop("email_guest_token_hash", None)
+    attach_booking_tiers(rows)
     return {"bookings": rows}
 
 

@@ -25,9 +25,10 @@ from app.schemas.admin import (
     UpdateEventRequest,
     UpdateStaffRolesRequest,
     ReverseSettlementRequest,
+    VenueContactUpdateRequest,
 )
 from app.services.email_service import queue_and_send_ticket_email
-from app.services.pricing_service import get_system_setting, invalidate_event_catalog_cache
+from app.services.pricing_service import get_system_setting, invalidate_event_catalog_cache, resolve_venue_contact
 from app.services.ticket_service import issue_master_ticket_for_booking
 from app.utils.security import now_iso, sha256_hex
 
@@ -341,6 +342,66 @@ def update_event(event_id: str, req: UpdateEventRequest, actor_id: str) -> Dict[
     return db.fetch_one("SELECT * FROM events WHERE id = %s", (event_id,))
 
 
+def update_event_venue_contact(event_id: str, req: VenueContactUpdateRequest, actor_id: str) -> Dict[str, Any]:
+    event = db.fetch_one("SELECT * FROM events WHERE id = %s", (event_id,))
+    if not event:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found.")
+
+    venue_name = req.venue.strip()
+    venue_address = req.venue_address.strip()
+    venue_contact_payload = {
+        "hosted_by": req.hosted_by.strip() or "IGNITE.HYD",
+        "contact_phone": req.contact_phone.strip(),
+        "contact_email": req.contact_email.strip(),
+        "schedule_label": req.schedule_label.strip(),
+        "map_query": req.map_query.strip(),
+        "latitude": req.latitude.strip(),
+        "longitude": req.longitude.strip(),
+        "google_maps_url": req.google_maps_url.strip(),
+    }
+    setting_key = f"venue_contact:{event_id}"
+    serialized = json.dumps(venue_contact_payload)
+    now = now_iso()
+
+    with db.connection() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            db._adapt_sql("UPDATE events SET venue = %s, venue_address = %s, updated_at = %s WHERE id = %s"),
+            (venue_name, venue_address, now, event_id),
+        )
+        cur.execute(
+            db._adapt_sql(
+                """
+                INSERT INTO system_settings (key, value, updated_by, updated_at)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = EXCLUDED.value,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at = EXCLUDED.updated_at
+                """
+            ),
+            (setting_key, serialized, actor_id, now),
+        )
+        cur.execute(
+            db._adapt_sql(
+                """
+                INSERT INTO audit_logs (id, actor_id, action, entity_type, entity_id, metadata)
+                VALUES (%s, %s, 'EVENT_VENUE_CONTACT_UPDATED', 'EVENT', %s, %s)
+                """
+            ),
+            (
+                str(uuid.uuid4()),
+                actor_id,
+                event_id,
+                json.dumps({"venue": venue_name, "venue_address": venue_address, **venue_contact_payload}),
+            ),
+        )
+
+    invalidate_event_catalog_cache()
+    updated_event = db.fetch_one("SELECT * FROM events WHERE id = %s", (event_id,))
+    return {"event": updated_event, "venue_contact": venue_contact_payload}
+
+
 def get_dashboard_metrics(event_id: Optional[str] = None, conn: Any = None) -> Dict[str, Any]:
     b_event_cond = "AND event_id = %s" if event_id else ""
     pr_event_cond = "AND b.event_id = %s" if event_id else ""
@@ -394,6 +455,39 @@ def get_dashboard_metrics(event_id: Optional[str] = None, conn: Any = None) -> D
     }
 
 
+def attach_booking_tiers(bookings: List[Dict[str, Any]], conn: Any = None) -> List[Dict[str, Any]]:
+    if not bookings:
+        return bookings
+    booking_ids = [b["id"] for b in bookings if b.get("id")]
+    if not booking_ids:
+        return bookings
+    placeholders = ", ".join("%s" for _ in booking_ids)
+    sql = f"""
+        SELECT bi.booking_id, bi.quantity, tt.name AS tier_name, tc.code AS category_code
+        FROM booking_items bi
+        JOIN ticket_tiers tt ON tt.id = bi.tier_id
+        JOIN ticket_categories tc ON tc.id = tt.category_id
+        WHERE bi.booking_id IN ({placeholders})
+        ORDER BY tc.display_order, tt.display_order
+    """
+    if conn is not None:
+        item_rows = db.query_all(conn, sql, tuple(booking_ids))
+    else:
+        with db.read_connection() as read_conn:
+            item_rows = db.query_all(read_conn, sql, tuple(booking_ids))
+
+    by_booking: Dict[str, List[Dict[str, Any]]] = {}
+    for row in item_rows:
+        by_booking.setdefault(row["booking_id"], []).append(row)
+
+    for b in bookings:
+        items = by_booking.get(b.get("id"), [])
+        b["tier_summary"] = ", ".join(f"{int(i['quantity'])}x {i['tier_name']}" for i in items)
+        b["tier_names"] = list(dict.fromkeys(i["tier_name"] for i in items))
+        b["category_codes"] = list(dict.fromkeys(i["category_code"] for i in items))
+    return bookings
+
+
 def export_bookings_csv(event_id: Optional[str] = None, offline_only: bool = False) -> str:
     filters = []
     params: list = []
@@ -405,7 +499,7 @@ def export_bookings_csv(event_id: Optional[str] = None, offline_only: bool = Fal
     where = f"WHERE {' AND '.join(filters)}" if filters else ""
     rows = db.fetch_all(
         f"""
-        SELECT b.booking_ref, b.buyer_name, b.buyer_email, b.buyer_phone,
+        SELECT b.id, b.booking_ref, b.buyer_name, b.buyer_email, b.buyer_phone,
                b.subtotal_amount, b.convenience_fee, b.total_amount, b.status,
                t.ticket_code, t.admits_total, t.admits_used, b.created_at
         FROM bookings b
@@ -415,13 +509,15 @@ def export_bookings_csv(event_id: Optional[str] = None, offline_only: bool = Fal
         """,
         tuple(params),
     )
+    attach_booking_tiers(rows)
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["Booking Ref", "Name", "Email", "Phone", "Subtotal", "Fee", "Total", "Status", "Ticket Code", "Admits Total", "Admits Used", "Created At"])
+    writer.writerow(["Booking Ref", "Name", "Email", "Phone", "Pass Tiers", "Subtotal", "Fee", "Total", "Status", "Ticket Code", "Admits Total", "Admits Used", "Created At"])
     for r in rows:
         writer.writerow([
             _spreadsheet_safe(r["booking_ref"]), _spreadsheet_safe(r["buyer_name"]),
             _spreadsheet_safe(r["buyer_email"]), _spreadsheet_safe(r["buyer_phone"]),
+            _spreadsheet_safe(r.get("tier_summary") or ""),
             r["subtotal_amount"], r["convenience_fee"], r["total_amount"], r["status"],
             r.get("ticket_code") or "", r.get("admits_total") or 0, r.get("admits_used") or 0, r["created_at"],
         ])
@@ -996,13 +1092,37 @@ def _get_admin_bootstrap_pg(
                 ORDER BY tc.display_order, tt.display_order, tpp.phase_type
             ) p
         ), '[]'::json),
-        'settings', COALESCE((SELECT json_object_agg(key, value) FROM system_settings WHERE key IN ('early_bird_global', 'convenience_fee')), '{}'::json),
+        'settings', COALESCE((
+            SELECT json_object_agg(key, value)
+            FROM system_settings
+            WHERE key IN ('early_bird_global', 'convenience_fee', 'venue_contact', 'venue_contact:' || (SELECT id::text FROM active_ev))
+        ), '{}'::json),
         'bookings', COALESCE((
             SELECT json_agg(row_to_json(bk)) FROM (
                 SELECT b.id, b.booking_ref, b.event_id, b.buyer_name, b.buyer_email, b.buyer_phone,
                        b.email_verified_at, b.subtotal_amount, b.convenience_fee, b.total_amount,
                        b.status, b.payment_method, b.created_by_staff_id, b.created_at, b.updated_at,
-                       t.id AS ticket_id, t.ticket_code, t.admits_total, t.admits_used, t.status AS ticket_status
+                       t.id AS ticket_id, t.ticket_code, t.admits_total, t.admits_used, t.status AS ticket_status,
+                       COALESCE((
+                           SELECT STRING_AGG(bi.quantity || 'x ' || tt.name, ', ' ORDER BY tc.display_order, tt.display_order)
+                           FROM booking_items bi
+                           JOIN ticket_tiers tt ON tt.id = bi.tier_id
+                           JOIN ticket_categories tc ON tc.id = tt.category_id
+                           WHERE bi.booking_id = b.id
+                       ), '') AS tier_summary,
+                       COALESCE((
+                           SELECT ARRAY_AGG(DISTINCT tt.name) FILTER (WHERE tt.name IS NOT NULL)
+                           FROM booking_items bi
+                           JOIN ticket_tiers tt ON tt.id = bi.tier_id
+                           WHERE bi.booking_id = b.id
+                       ), ARRAY[]::varchar[]) AS tier_names,
+                       COALESCE((
+                           SELECT ARRAY_AGG(DISTINCT tc.code) FILTER (WHERE tc.code IS NOT NULL)
+                           FROM booking_items bi
+                           JOIN ticket_tiers tt ON tt.id = bi.tier_id
+                           JOIN ticket_categories tc ON tc.id = tt.category_id
+                           WHERE bi.booking_id = b.id
+                       ), ARRAY[]::varchar[]) AS category_codes
                 FROM bookings b
                 LEFT JOIN tickets t ON t.booking_id = b.id
                 WHERE b.event_id = (SELECT id FROM active_ev)
@@ -1141,6 +1261,8 @@ def _get_admin_bootstrap_pg(
     settings_obj = payload.get("settings") or {}
     settings_obj.setdefault("early_bird_global", {"enabled": True, "require_access_code": False})
     settings_obj.setdefault("convenience_fee", {"enabled": True, "type": "PERCENTAGE", "value": 2.5})
+    settings_obj["venue_contact"] = resolve_venue_contact(settings_obj, active_event_id)
+    settings_obj.pop(f"venue_contact:{active_event_id}", None)
 
     return {
         "me": staff,
@@ -1219,6 +1341,13 @@ def get_admin_bootstrap(staff: Dict[str, Any], requested_event_id: Optional[str]
             (eid,),
         )
         admin_settings = get_admin_settings(conn=conn)
+        vc_rows = db.query_all(
+            conn,
+            "SELECT key, value FROM system_settings WHERE key IN (%s, %s)",
+            ("venue_contact", f"venue_contact:{eid}"),
+        )
+        vc_map = {r["key"]: r["value"] for r in vc_rows}
+        admin_settings["venue_contact"] = resolve_venue_contact(vc_map, eid)
         bookings = db.query_all(
             conn,
             """
@@ -1234,6 +1363,7 @@ def get_admin_bootstrap(staff: Dict[str, Any], requested_event_id: Optional[str]
         for r in bookings:
             r.pop("guest_token_hash", None)
             r.pop("email_guest_token_hash", None)
+        attach_booking_tiers(bookings, conn=conn)
 
         audit_logs = db.query_all(
             conn,

@@ -34,6 +34,17 @@ export interface TicketCategory {
   tiers: TicketTier[];
 }
 
+export interface VenueContactInfo {
+  hosted_by: string;
+  contact_phone: string;
+  contact_email: string;
+  schedule_label: string;
+  map_query: string;
+  latitude: string;
+  longitude: string;
+  google_maps_url: string;
+}
+
 export interface EventCatalog {
   id: string;
   title: string;
@@ -63,6 +74,7 @@ export interface EventCatalog {
     type: "PERCENTAGE" | "FLAT";
     value: number;
   };
+  venue_contact?: VenueContactInfo;
   categories: TicketCategory[];
 }
 
@@ -82,7 +94,9 @@ export interface GuestTicket {
   status: "ISSUED" | "PARTIALLY_USED" | "GATE_VALIDATED" | "CANCELLED";
   event_title: string;
   event_venue: string;
+  event_venue_address?: string | null;
   event_start_time: string;
+  venue_contact?: VenueContactInfo;
   items: {
     quantity: number;
     unit_price: number;

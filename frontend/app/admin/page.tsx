@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { AlertTriangle, BarChart3, Download, IndianRupee, LifeBuoy, LogOut, Menu, PanelLeftClose, PanelLeftOpen, QrCode, RefreshCw, Shield, Tag, Utensils, Users, Wallet, X } from "lucide-react";
+import { AlertTriangle, BarChart3, Download, IndianRupee, LifeBuoy, LogOut, MapPin, Menu, PanelLeftClose, PanelLeftOpen, QrCode, RefreshCw, Shield, Tag, Utensils, Users, Wallet, X } from "lucide-react";
 import { StaffHeader } from "@/components/StaffHeader";
 import { supabase } from "@/lib/supabase";
 import { apiDownload, apiFetch } from "@/lib/api";
@@ -46,6 +46,9 @@ interface AdminBooking {
   admits_total: number | null;
   admits_used: number | null;
   ticket_status: string | null;
+  tier_summary?: string | null;
+  tier_names?: string[];
+  category_codes?: string[];
 }
 
 interface AdminAuditLog {
@@ -196,13 +199,29 @@ interface SupportRequestRow {
   created_at: string;
 }
 
+interface VenueContactSettings {
+  hosted_by: string;
+  contact_phone: string;
+  contact_email: string;
+  schedule_label: string;
+  map_query: string;
+  latitude: string;
+  longitude: string;
+  google_maps_url: string;
+}
+
+interface VenueContactDraft extends VenueContactSettings {
+  venue: string;
+  venue_address: string;
+}
+
 interface AdminBootstrapResponse {
   me: { id: string; roles: string[] };
   events: AdminEvent[];
   active_event_id: string;
   metrics: DashboardMetrics;
   pricing_phases: PricingRow[];
-  settings: { early_bird_global?: { enabled: boolean } };
+  settings: { early_bird_global?: { enabled: boolean }; venue_contact?: VenueContactSettings };
   bookings: AdminBooking[];
   audit_logs: AdminAuditLog[];
   finance: FinanceReport;
@@ -358,6 +377,8 @@ export default function AdminDashboardPage() {
     total_capacity: "5000",
   });
   const [eventDraft, setEventDraft] = useState<EventDraft | null>(null);
+  const [venueContactDraft, setVenueContactDraft] = useState<VenueContactDraft | null>(null);
+  const [venueContactSaving, setVenueContactSaving] = useState(false);
   const [eventSetupConfirmed, setEventSetupConfirmed] = useState(false);
   const [roles, setRoles] = useState<string[]>([]);
   const [metrics, setMetrics] = useState<DashboardMetrics | null>(null);
@@ -366,12 +387,14 @@ export default function AdminDashboardPage() {
   const [portalSection, setPortalSection] = useState<PortalSection>("overview");
   const [recordSearch, setRecordSearch] = useState("");
   const [bookingStatusFilter, setBookingStatusFilter] = useState("ALL");
+  const [bookingTierFilter, setBookingTierFilter] = useState("ALL");
   const [recordsError, setRecordsError] = useState<string | null>(null);
   const [pricing, setPricing] = useState<PricingRow[]>([]);
   const [priceEdits, setPriceEdits] = useState<Record<string, string>>({});
   const [earlyBirdGlobal, setEarlyBirdGlobal] = useState(true);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [staffProfiles, setStaffProfiles] = useState<StaffProfile[]>([]);
   const [staffRoleDrafts, setStaffRoleDrafts] = useState<Record<string, string[]>>({});
   const [staffAssignments, setStaffAssignments] = useState<EventStaffAssignment[]>([]);
@@ -490,6 +513,19 @@ export default function AdminDashboardPage() {
       food_validation_enabled: event.food_validation_enabled,
       status: event.status,
     });
+    const vc = boot.settings?.venue_contact;
+    setVenueContactDraft({
+      venue: event.venue,
+      venue_address: event.venue_address ?? "",
+      hosted_by: vc?.hosted_by ?? "IGNITE.HYD × EESAREKKADA",
+      contact_phone: vc?.contact_phone ?? "+91 63052 77053",
+      contact_email: vc?.contact_email ?? "contact@ignitehyd.in",
+      schedule_label: vc?.schedule_label ?? "",
+      map_query: vc?.map_query ?? "",
+      latitude: vc?.latitude ?? "",
+      longitude: vc?.longitude ?? "",
+      google_maps_url: vc?.google_maps_url ?? "",
+    });
     setMetrics(boot.metrics);
     setPricing(boot.pricing_phases);
     setEarlyBirdGlobal(Boolean(boot.settings?.early_bird_global?.enabled ?? true));
@@ -569,11 +605,29 @@ export default function AdminDashboardPage() {
     ...(isSuperAdmin ? [{ id: "team" as const, label: "Staff & access", icon: Users }] : []),
   ];
 
+  const loadSupportRequests = async (
+    accessToken: string,
+    filter: "ALL" | "OPEN" | "UNDER_PROCESS" | "RESOLVED" = supportFilter
+  ) => {
+    const q = filter === "ALL" ? "" : `?status=${filter}`;
+    const res = await apiFetch<{ requests: SupportRequestRow[] }>(`/admin/support${q}`, {}, accessToken);
+    setSupportRequests(res.requests);
+    setSupportReplyDrafts((prev) => {
+      const next = { ...prev };
+      for (const r of res.requests) {
+        if (next[r.id] === undefined) next[r.id] = r.admin_response ?? "";
+      }
+      return next;
+    });
+  };
+
   useEffect(() => {
     if (!token || !isAdmin || portalSection !== "support") return;
+    let active = true;
     const q = supportFilter === "ALL" ? "" : `?status=${supportFilter}`;
     apiFetch<{ requests: SupportRequestRow[] }>(`/admin/support${q}`, {}, token)
       .then((res) => {
+        if (!active) return;
         setSupportRequests(res.requests);
         setSupportReplyDrafts((prev) => {
           const next = { ...prev };
@@ -583,7 +637,14 @@ export default function AdminDashboardPage() {
           return next;
         });
       })
-      .catch((err) => setStatusMsg(err instanceof Error ? err.message : "Could not load support requests."));
+      .catch((err) => {
+        if (active) {
+          setStatusMsg(err instanceof Error ? err.message : "Could not load support requests.");
+        }
+      });
+    return () => {
+      active = false;
+    };
   }, [token, isAdmin, portalSection, supportFilter]);
 
   const handleUpdateSupport = async (reqId: string, nextStatus: "UNDER_PROCESS" | "RESOLVED") => {
@@ -741,6 +802,43 @@ export default function AdminDashboardPage() {
       setStatusMsg(next ? "Event setup confirmed; ticket sales are enabled." : "Event confirmation removed; ticket sales are paused.");
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : "Could not update event confirmation.");
+    }
+  };
+
+  const handleSaveVenueContact = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token || !eventId || !venueContactDraft) return;
+    setVenueContactSaving(true);
+    setStatusMsg(null);
+    try {
+      const saved = await apiFetch<{ event: AdminEvent; venue_contact: VenueContactSettings }>(
+        `/admin/events/${eventId}/venue-contact`,
+        {
+          method: "PUT",
+          body: JSON.stringify(venueContactDraft),
+        },
+        token
+      );
+      setEvents((prev) => prev.map((ev) => (ev.id === eventId ? saved.event : ev)));
+      setEventDraft((prev) =>
+        prev
+          ? {
+              ...prev,
+              venue: saved.event.venue,
+              venue_address: saved.event.venue_address ?? "",
+            }
+          : prev
+      );
+      setVenueContactDraft({
+        venue: saved.event.venue,
+        venue_address: saved.event.venue_address ?? "",
+        ...saved.venue_contact,
+      });
+      setStatusMsg("Venue, Google Maps location, and contact details updated live.");
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : "Could not save venue and contact details.");
+    } finally {
+      setVenueContactSaving(false);
     }
   };
 
@@ -925,9 +1023,11 @@ export default function AdminDashboardPage() {
     kind: OperationsReportKind,
     offset: number,
     reportEventId: string | null = eventId,
-    searchText = recordSearch
+    searchText = recordSearch,
+    accessTokenOverride?: string
   ) => {
-    if (!token || !reportEventId) return;
+    const activeToken = accessTokenOverride ?? token;
+    if (!activeToken || !reportEventId) return;
     setOperationsBusy(true);
     try {
       const params = new URLSearchParams({
@@ -939,7 +1039,7 @@ export default function AdminDashboardPage() {
       const response = await apiFetch<OperationsReportResponse>(
         `/admin/reports/${kind}?${params.toString()}`,
         {},
-        token
+        activeToken
       );
       const rows = kind === "attendees"
         ? response.attendees
@@ -953,6 +1053,40 @@ export default function AdminDashboardPage() {
       setStatusMsg(err instanceof Error ? `Report failed to load: ${err.message}` : "Report failed to load.");
     } finally {
       setOperationsBusy(false);
+    }
+  };
+
+  const handleRefresh = async () => {
+    if (refreshing || loading) return;
+    setRefreshing(true);
+    setStatusMsg(null);
+    try {
+      const { data } = await supabase.auth.getSession();
+      const activeToken = data.session?.access_token ?? token;
+      if (!activeToken) {
+        router.push("/auth/login");
+        return;
+      }
+      if (activeToken !== token) {
+        setToken(activeToken);
+      }
+      await loadData(activeToken, eventId ?? undefined, roles);
+      if (portalSection === "operations") {
+        await loadOperationsReport(operationsReportKind, operationsOffset, eventId, recordSearch, activeToken);
+      } else if (portalSection === "support" && isAdmin) {
+        await loadSupportRequests(activeToken, supportFilter);
+      }
+      setStatusMsg(
+        `Refreshed at ${new Date().toLocaleTimeString("en-IN", {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        })}.`
+      );
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? `Refresh failed: ${err.message}` : "Refresh failed.");
+    } finally {
+      setRefreshing(false);
     }
   };
 
@@ -988,12 +1122,31 @@ export default function AdminDashboardPage() {
       booking.buyer_phone,
       booking.ticket_code,
       booking.status,
+      booking.tier_summary,
     ].some((value) => String(value ?? "").toLocaleLowerCase().includes(normalizedRecordSearch))
   );
-  const visibleBookings = filteredBookings.filter(
-    (booking) => bookingStatusFilter === "ALL" || booking.status === bookingStatusFilter
-  );
+  const visibleBookings = filteredBookings.filter((booking) => {
+    const statusOk = bookingStatusFilter === "ALL" || booking.status === bookingStatusFilter;
+    if (!statusOk) return false;
+    if (bookingTierFilter === "ALL") return true;
+    if (bookingTierFilter.startsWith("CAT:")) {
+      const code = bookingTierFilter.slice(4);
+      return (booking.category_codes ?? []).includes(code);
+    }
+    if (bookingTierFilter.startsWith("TIER:")) {
+      const name = bookingTierFilter.slice(5);
+      return (booking.tier_names ?? []).includes(name);
+    }
+    return true;
+  });
   const bookingStatuses = [...new Set(bookings.map((booking) => booking.status))].sort();
+  const bookingCategories = [...new Set(bookings.flatMap((booking) => booking.category_codes ?? []))].sort();
+  const bookingTierNames = [
+    ...new Set([
+      ...pricing.map((row) => row.tier_name),
+      ...bookings.flatMap((booking) => booking.tier_names ?? []),
+    ]),
+  ];
   const filteredAuditLogs = auditLogs.filter((log) =>
     [
       log.action,
@@ -1228,18 +1381,12 @@ export default function AdminDashboardPage() {
                 ))}
                 <button
                   type="button"
-                  onClick={() => {
-                    if (!token) return;
-                    setStatusMsg(null);
-                    loadData(token, eventId ?? undefined, roles).catch((err) => {
-                      setStatusMsg(err instanceof Error ? `Refresh failed: ${err.message}` : "Refresh failed.");
-                    });
-                  }}
-                  disabled={loading || !token}
+                  onClick={() => void handleRefresh()}
+                  disabled={loading || refreshing || !token}
                   className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-bold text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-50"
                 >
-                  <RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-                  Refresh
+                  <RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${loading || refreshing ? "animate-spin" : ""}`} />
+                  {refreshing ? "Refreshing..." : "Refresh"}
                 </button>
               </div>
             </div>
@@ -1274,6 +1421,92 @@ export default function AdminDashboardPage() {
 
         {portalSection === "event" && isAdmin && eventDraft && (
           <section className="mb-6 rounded-2xl border border-zinc-800 bg-zinc-950 p-5">
+            {venueContactDraft && (
+              <form onSubmit={handleSaveVenueContact} className="mb-6 rounded-xl border border-amber-500/30 bg-zinc-900/60 p-4">
+                <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h2 className="flex items-center gap-2 text-sm font-extrabold text-white">
+                      <MapPin className="h-4 w-4 text-amber-400" />
+                      Venue, Google Maps &amp; Contact Details
+                    </h2>
+                    <p className="mt-1 text-xs text-zinc-400">
+                      Updates the public Venue &amp; Map section, map coordinates, and helpline details immediately without pausing ticket sales.
+                    </p>
+                  </div>
+                  <a
+                    href={
+                      venueContactDraft.google_maps_url.trim() ||
+                      (venueContactDraft.latitude.trim() && venueContactDraft.longitude.trim()
+                        ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                            `${venueContactDraft.latitude.trim()},${venueContactDraft.longitude.trim()}`
+                          )}`
+                        : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                            venueContactDraft.map_query.trim() ||
+                              [venueContactDraft.venue.trim(), venueContactDraft.venue_address.trim()].filter(Boolean).join(", ") ||
+                              "Hyderabad"
+                          )}`)
+                    }
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs font-bold text-amber-300 hover:bg-zinc-800"
+                  >
+                    Preview Pin in Google Maps
+                  </a>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  {([
+                    ["venue", "Venue Name *", "Edulakanti Ram Reddy Gardens", true],
+                    ["venue_address", "Location / Area", "Near L.B Nagar, Hyderabad, Telangana", false],
+                    ["hosted_by", "Powered & Hosted By", "IGNITE.HYD × EESAREKKADA", false],
+                    ["contact_phone", "Contact & Helpline Phone", "+91 63052 77053", false],
+                    ["contact_email", "Contact Email", "contact@ignitehyd.in", false],
+                    ["schedule_label", "Schedule Label (optional)", "Dec 31st, 2026 (Thu) • 6:00 PM Golden Hour", false],
+                    ["map_query", "Google Maps Place Query", "Edulakanti Ram Reddy Gardens, LB Nagar", false],
+                    ["latitude", "Latitude (optional)", "17.3374", false],
+                    ["longitude", "Longitude (optional)", "78.5435", false],
+                  ] as const).map(([field, label, placeholder, isRequired]) => (
+                    <label key={field} className="text-xs font-semibold text-zinc-300">
+                      {label}
+                      <input
+                        required={isRequired}
+                        type={field === "contact_email" ? "email" : "text"}
+                        placeholder={placeholder}
+                        value={venueContactDraft[field]}
+                        onChange={(e) =>
+                          setVenueContactDraft((draft) => (draft ? { ...draft, [field]: e.target.value } : draft))
+                        }
+                        className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-white"
+                      />
+                    </label>
+                  ))}
+                  <label className="text-xs font-semibold text-zinc-300 sm:col-span-2 lg:col-span-3">
+                    Custom Google Maps Directions URL (optional override)
+                    <input
+                      type="url"
+                      placeholder="https://maps.app.goo.gl/... or leave blank to auto-generate from venue/coordinates"
+                      value={venueContactDraft.google_maps_url}
+                      onChange={(e) =>
+                        setVenueContactDraft((draft) =>
+                          draft ? { ...draft, google_maps_url: e.target.value } : draft
+                        )
+                      }
+                      className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-white"
+                    />
+                  </label>
+                </div>
+
+                <div className="mt-4 flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={venueContactSaving}
+                    className="rounded-lg bg-amber-500 px-4 py-2 text-xs font-extrabold text-zinc-950 disabled:opacity-50"
+                  >
+                    {venueContactSaving ? "Saving..." : "Save Venue & Contact Details"}
+                  </button>
+                </div>
+              </form>
+            )}
             <form onSubmit={handleCreateEvent} className="mb-6 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
               <div className="mb-3">
                 <h2 className="text-sm font-extrabold text-white">Create another event</h2>
@@ -1622,18 +1855,12 @@ export default function AdminDashboardPage() {
             </div>
             <button
               type="button"
-              onClick={() => {
-                if (!token) return;
-                setStatusMsg(null);
-                loadData(token, eventId ?? undefined, roles).catch((err) => {
-                  setStatusMsg(err instanceof Error ? `Refresh failed: ${err.message}` : "Refresh failed.");
-                });
-              }}
-              disabled={loading || !token}
-              className="inline-flex min-h-10 items-center gap-2 rounded-xl border border-zinc-700 px-3 py-2 text-xs font-bold text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-50"
+              onClick={() => void handleRefresh()}
+              disabled={loading || refreshing || !token}
+              className="inline-flex min-h-10 items-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-bold text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-50"
             >
-              <RefreshCw aria-hidden="true" className="h-4 w-4" />
-              Refresh
+              <RefreshCw aria-hidden="true" className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
+              {refreshing ? "Refreshing..." : "Refresh"}
             </button>
           </div>
           {recordsError && (
@@ -1654,18 +1881,37 @@ export default function AdminDashboardPage() {
                 className="min-h-10 w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 text-sm text-white placeholder:text-zinc-500 sm:w-80"
               />
               {portalSection === "bookings" && (
-                <label className="sr-only" htmlFor="booking-status-filter">Filter by booking status</label>
-              )}
-              {portalSection === "bookings" && (
-                <select
-                  id="booking-status-filter"
-                  value={bookingStatusFilter}
-                  onChange={(event) => setBookingStatusFilter(event.target.value)}
-                  className="min-h-10 rounded-xl border border-zinc-800 bg-zinc-900 px-3 text-sm text-white"
-                >
-                  <option value="ALL">All booking statuses</option>
-                  {bookingStatuses.map((status) => <option key={status} value={status}>{status.replace(/_/g, " ")}</option>)}
-                </select>
+                <>
+                  <label className="sr-only" htmlFor="booking-status-filter">Filter by booking status</label>
+                  <select
+                    id="booking-status-filter"
+                    value={bookingStatusFilter}
+                    onChange={(event) => setBookingStatusFilter(event.target.value)}
+                    className="min-h-10 rounded-xl border border-zinc-800 bg-zinc-900 px-3 text-sm text-white"
+                  >
+                    <option value="ALL">All booking statuses</option>
+                    {bookingStatuses.map((status) => <option key={status} value={status}>{status.replace(/_/g, " ")}</option>)}
+                  </select>
+                  <label className="sr-only" htmlFor="booking-tier-filter">Filter by pass tier</label>
+                  <select
+                    id="booking-tier-filter"
+                    value={bookingTierFilter}
+                    onChange={(event) => setBookingTierFilter(event.target.value)}
+                    className="min-h-10 rounded-xl border border-zinc-800 bg-zinc-900 px-3 text-sm text-white"
+                  >
+                    <option value="ALL">All pass tiers</option>
+                    {bookingCategories.map((code) => (
+                      <option key={`cat-${code}`} value={`CAT:${code}`}>
+                        Category: {code}
+                      </option>
+                    ))}
+                    {bookingTierNames.map((name) => (
+                      <option key={`tier-${name}`} value={`TIER:${name}`}>
+                        Tier: {name}
+                      </option>
+                    ))}
+                  </select>
+                </>
               )}
             </div>
             {portalSection === "bookings" && (
@@ -1677,11 +1923,12 @@ export default function AdminDashboardPage() {
 
           {portalSection === "bookings" ? (
             <div className="overflow-x-auto rounded-xl border border-zinc-800">
-              <table className="w-full min-w-[980px] text-left text-xs">
+              <table className="w-full min-w-[1080px] text-left text-xs">
                 <thead className="bg-zinc-900 text-zinc-400">
                   <tr>
                     <th className="px-3 py-3">Booking</th>
                     <th className="px-3 py-3">Attendee</th>
+                    <th className="px-3 py-3">Pass tier</th>
                     <th className="px-3 py-3">Ticket</th>
                     <th className="px-3 py-3">Admits</th>
                     <th className="px-3 py-3">Amount</th>
@@ -1698,6 +1945,25 @@ export default function AdminDashboardPage() {
                         <div className="font-semibold">{booking.buyer_name}</div>
                         <div className="mt-1 text-zinc-400">{booking.buyer_email}</div>
                         <div className="mt-1 text-zinc-500">{booking.buyer_phone}</div>
+                      </td>
+                      <td className="px-3 py-3">
+                        <div className="flex flex-wrap gap-1">
+                          {(booking.category_codes ?? []).map((code) => (
+                            <span
+                              key={code}
+                              className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                                code === "VIP"
+                                  ? "border-amber-500/40 bg-amber-500/15 text-amber-400"
+                                  : "border-teal-500/30 bg-teal-500/15 text-teal-300"
+                              }`}
+                            >
+                              {code}
+                            </span>
+                          ))}
+                        </div>
+                        <div className="mt-1 font-medium text-white">
+                          {booking.tier_summary || "—"}
+                        </div>
                       </td>
                       <td className="px-3 py-3">
                         <div>{booking.ticket_code || "—"}</div>
@@ -1727,7 +1993,7 @@ export default function AdminDashboardPage() {
                   ))}
                   {visibleBookings.length === 0 && (
                     <tr>
-                      <td colSpan={8} className="px-3 py-8 text-center text-zinc-500">
+                      <td colSpan={9} className="px-3 py-8 text-center text-zinc-500">
                         {bookings.length === 0 ? "No bookings available for this event." : "No bookings match the selected filters."}
                       </td>
                     </tr>
@@ -2155,10 +2421,13 @@ export default function AdminDashboardPage() {
 
           <div className="mt-6 flex flex-wrap justify-end gap-3 border-t border-zinc-900 pt-4">
             <button
-              onClick={() => token && loadData(token, eventId ?? undefined, roles)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-800 px-4 py-2 text-xs font-bold text-zinc-300 hover:bg-zinc-900"
+              type="button"
+              onClick={() => void handleRefresh()}
+              disabled={loading || refreshing || !token}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900 px-4 py-2 text-xs font-bold text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
             >
-              <RefreshCw className="h-3.5 w-3.5" /> Refresh
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
+              {refreshing ? "Refreshing..." : "Refresh"}
             </button>
           </div>
         </section>
@@ -2171,22 +2440,34 @@ export default function AdminDashboardPage() {
                   <LifeBuoy className="h-5 w-5 text-amber-400" />
                   Support Requests &amp; Issue Resolution
                 </h2>
-                <p className="text-xs text-zinc-400">
+                <p className="mt-0.5 text-xs text-zinc-400">
                   Mark requests as Under Process or Resolved and send an automated status email to the attendee.
                 </p>
               </div>
-              <div className="flex gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 {(["ALL", "OPEN", "UNDER_PROCESS", "RESOLVED"] as const).map((st) => (
                   <button
                     key={st}
+                    type="button"
                     onClick={() => setSupportFilter(st)}
-                    className={`rounded-lg px-3 py-1.5 text-xs font-bold ${
-                      supportFilter === st ? "bg-amber-500 text-zinc-950" : "bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-bold transition ${
+                      supportFilter === st
+                        ? "border-amber-500/40 bg-amber-500 text-zinc-950"
+                        : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
                     }`}
                   >
                     {st.replace("_", " ")}
                   </button>
                 ))}
+                <button
+                  type="button"
+                  onClick={() => void handleRefresh()}
+                  disabled={loading || refreshing || !token}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs font-bold text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
+                  {refreshing ? "Refreshing..." : "Refresh"}
+                </button>
               </div>
             </div>
 
@@ -2197,39 +2478,39 @@ export default function AdminDashboardPage() {
             ) : (
               <div className="space-y-4">
                 {supportRequests.map((req) => (
-                  <div key={req.id} className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5">
+                  <div key={req.id} className="rounded-2xl border border-zinc-800 bg-zinc-900 p-5">
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div>
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono text-xs font-bold text-amber-400">{req.ticket_number}</span>
-                          <span className="rounded-full bg-zinc-800 px-2 py-0.5 text-[10px] font-bold text-zinc-300">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-xs font-extrabold text-amber-400">{req.ticket_number}</span>
+                          <span className="rounded-full border border-zinc-800 bg-zinc-950 px-2.5 py-0.5 text-[10px] font-bold text-zinc-300">
                             {req.category}
                           </span>
                           <span
-                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                            className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${
                               req.status === "RESOLVED"
-                                ? "bg-emerald-500/20 text-emerald-300"
+                                ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-300"
                                 : req.status === "UNDER_PROCESS"
-                                  ? "bg-amber-500/20 text-amber-300"
-                                  : "bg-rose-500/20 text-rose-300"
+                                  ? "border-amber-500/40 bg-amber-500/15 text-amber-400"
+                                  : "border-red-500/30 bg-red-500/10 text-red-400"
                             }`}
                           >
                             {req.status.replace("_", " ")}
                           </span>
                         </div>
-                        <h3 className="mt-1.5 text-sm font-bold text-white">{req.subject}</h3>
+                        <h3 className="mt-2 text-sm font-extrabold text-white">{req.subject}</h3>
                         <p className="mt-1 text-xs text-zinc-400">
                           {req.requester_name} ({req.requester_email}
                           {req.requester_phone ? ` • ${req.requester_phone}` : ""})
                           {req.booking_ref ? ` • Ref: ${req.booking_ref}` : ""}
                         </p>
                       </div>
-                      <span className="text-[11px] text-zinc-500">{formatDateTime(req.created_at)}</span>
+                      <span className="text-[11px] font-medium text-zinc-500">{formatDateTime(req.created_at)}</span>
                     </div>
 
-                    <p className="mt-3 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 text-xs leading-relaxed text-zinc-300">
+                    <div className="mt-3 rounded-xl border border-zinc-800 bg-zinc-950 p-3.5 text-xs leading-relaxed text-white">
                       {req.description}
-                    </p>
+                    </div>
 
                     <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
                       <input
@@ -2241,18 +2522,20 @@ export default function AdminDashboardPage() {
                         placeholder="Add response / resolution note for the user email..."
                         className="flex-1 rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-white outline-none focus:border-amber-500"
                       />
-                      <div className="flex gap-2">
+                      <div className="flex flex-wrap gap-2">
                         <button
+                          type="button"
                           disabled={supportBusyId === req.id}
                           onClick={() => handleUpdateSupport(req.id, "UNDER_PROCESS")}
-                          className="rounded-xl border border-amber-500/40 bg-amber-500/15 px-3.5 py-2 text-xs font-bold text-amber-300 hover:bg-amber-500/25 disabled:opacity-40"
+                          className="rounded-xl border border-amber-500/40 bg-amber-500/15 px-3.5 py-2 text-xs font-bold text-amber-400 hover:bg-amber-500/25 disabled:opacity-40"
                         >
                           Under Process &amp; Email
                         </button>
                         <button
+                          type="button"
                           disabled={supportBusyId === req.id}
                           onClick={() => handleUpdateSupport(req.id, "RESOLVED")}
-                          className="rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-bold text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
+                          className="rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-bold text-zinc-950 disabled:opacity-40"
                         >
                           Resolve &amp; Email
                         </button>

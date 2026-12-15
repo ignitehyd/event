@@ -8,11 +8,14 @@ import {
   ArrowLeft,
   BadgeCheck,
   Download,
+  ExternalLink,
   MapPin,
+  Phone,
   QrCode,
   AlertCircle,
 } from "lucide-react";
 import { apiFetch } from "@/lib/api";
+import { buildVenueDirectionsUrl, buildVenueMapEmbedUrl } from "@/lib/maps";
 import type { GuestTicket } from "@/lib/types";
 
 function formatEventDate(value: string) {
@@ -294,17 +297,65 @@ export default function TicketPassPage() {
                 </div>
               </article>
 
-              {/* Venue Info Card */}
+              {/* Venue & Embedded Map Card */}
               <article className="flex w-full flex-col gap-3 rounded-2xl border border-[#BDC9C1] bg-white p-4 text-[#181C1C]">
                 <header className="flex items-start gap-3">
                   <MapPin className="mt-0.5 h-5 w-5 shrink-0 text-[#005D42]" aria-hidden="true" />
-                  <div className="flex flex-col gap-0.5">
+                  <div className="min-w-0 flex-1 flex-col gap-0.5">
                     <h2 className="text-base font-semibold text-[#181C1C]">{ticket.event_venue}</h2>
-                    <p className="text-xs text-[#3E4943]">
-                      {formatEventDate(ticket.event_start_time)} • Gates open 7:00 PM IST
+                    {ticket.event_venue_address && (
+                      <p className="text-xs text-[#3E4943]">{ticket.event_venue_address}</p>
+                    )}
+                    <p className="mt-0.5 text-xs text-[#3E4943]">
+                      {ticket.venue_contact?.schedule_label?.trim() ||
+                        `${formatEventDate(ticket.event_start_time)} • Gates open 7:00 PM IST`}
                     </p>
                   </div>
                 </header>
+
+                <div className="no-print overflow-hidden rounded-xl border border-[#BDC9C1] bg-[#F1F4F3]">
+                  <iframe
+                    title={`Map for ${ticket.event_venue}`}
+                    src={buildVenueMapEmbedUrl({
+                      venue: ticket.event_venue,
+                      venueAddress: ticket.event_venue_address,
+                      mapQuery: ticket.venue_contact?.map_query,
+                      latitude: ticket.venue_contact?.latitude,
+                      longitude: ticket.venue_contact?.longitude,
+                    })}
+                    loading="lazy"
+                    referrerPolicy="no-referrer-when-downgrade"
+                    className="h-52 w-full border-0"
+                  />
+                </div>
+
+                <div className="no-print flex flex-wrap gap-2">
+                  <a
+                    href={buildVenueDirectionsUrl({
+                      venue: ticket.event_venue,
+                      venueAddress: ticket.event_venue_address,
+                      mapQuery: ticket.venue_contact?.map_query,
+                      latitude: ticket.venue_contact?.latitude,
+                      longitude: ticket.venue_contact?.longitude,
+                      googleMapsUrl: ticket.venue_contact?.google_maps_url,
+                    })}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-[#005D42] bg-[#F7FAF9] px-3 py-2.5 text-xs font-semibold text-[#005D42] transition-colors hover:bg-[#D9E5DD]"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    Open Directions in Google Maps
+                  </a>
+                  {ticket.venue_contact?.contact_phone && (
+                    <a
+                      href={`tel:${ticket.venue_contact.contact_phone.replace(/[^\d+]/g, "")}`}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#BDC9C1] bg-white px-3 py-2.5 text-xs font-semibold text-[#181C1C] transition-colors hover:bg-[#F1F4F3]"
+                    >
+                      <Phone className="h-3.5 w-3.5 shrink-0 text-[#005D42]" aria-hidden="true" />
+                      {ticket.venue_contact.contact_phone}
+                    </a>
+                  )}
+                </div>
               </article>
 
               {/* Download PDF Pass Action */}

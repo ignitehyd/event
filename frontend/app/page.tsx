@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import Image from "next/image";
 import { useRouter } from "next/navigation";
 import Script from "next/script";
 import { AnimatePresence, motion } from "motion/react";
@@ -10,12 +11,14 @@ import {
   CheckCircle2,
   Crown,
   Edit3,
+  ExternalLink,
   Flame,
   Lock,
   Mail,
   MapPin,
   Minus,
   Music,
+  Phone,
   Plus,
   RefreshCw,
   ShieldCheck,
@@ -27,15 +30,13 @@ import {
 } from "lucide-react";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
+import { PromoMarquee } from "@/components/PromoMarquee";
+import { NyeSparklesCanvas } from "@/components/NyeSparklesCanvas";
 import { VerifyPaymentModal } from "@/components/VerifyPaymentModal";
 import { apiFetch } from "@/lib/api";
+import { buildVenueDirectionsUrl, buildVenueMapEmbedUrl } from "@/lib/maps";
+import { loadRazorpayCheckoutScript } from "@/lib/razorpay";
 import type { EventCatalog, TicketTier } from "@/lib/types";
-
-declare global {
-  interface Window {
-    Razorpay: new (options: Record<string, unknown>) => { open: () => void };
-  }
-}
 
 interface PendingCheckoutOrder {
   fingerprint: string;
@@ -46,28 +47,6 @@ interface PendingCheckoutOrder {
   order_id: string;
   amount: number;
   currency: string;
-}
-
-function loadRazorpayCheckoutScript(): Promise<void> {
-  if (typeof window === "undefined") return Promise.reject(new Error("Browser required."));
-  if (window.Razorpay) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    const existing = document.querySelector<HTMLScriptElement>('script[src="https://checkout.razorpay.com/v1/checkout.js"]');
-    if (existing) {
-      existing.addEventListener("load", () => (window.Razorpay ? resolve() : reject(new Error("Razorpay checkout failed to initialize."))), { once: true });
-      existing.addEventListener("error", () => reject(new Error("Could not load Razorpay checkout.js. Check network or ad-blocker.")), { once: true });
-      window.setTimeout(() => {
-        if (window.Razorpay) resolve();
-      }, 300);
-      return;
-    }
-    const script = document.createElement("script");
-    script.src = "https://checkout.razorpay.com/v1/checkout.js";
-    script.async = true;
-    script.onload = () => (window.Razorpay ? resolve() : reject(new Error("Razorpay checkout failed to initialize.")));
-    script.onerror = () => reject(new Error("Could not load Razorpay checkout.js. Check network or ad-blocker."));
-    document.body.appendChild(script);
-  });
 }
 
 function CountdownTimer({ targetIso }: { targetIso: string }) {
@@ -89,21 +68,21 @@ function CountdownTimer({ targetIso }: { targetIso: string }) {
   }, [targetIso]);
 
   return (
-    <div className="grid grid-cols-4 gap-2 sm:gap-3">
+    <div className="grid w-full max-w-lg grid-cols-4 gap-2 sm:gap-3">
       {[
-        { label: "Days", val: diff.days },
-        { label: "Hours", val: diff.hours },
-        { label: "Mins", val: diff.minutes },
-        { label: "Secs", val: diff.seconds },
+        { label: "DAYS", val: diff.days },
+        { label: "HOURS", val: diff.hours },
+        { label: "MINS", val: diff.minutes },
+        { label: "SECS", val: diff.seconds },
       ].map((item) => (
         <div
           key={item.label}
-          className="rounded-2xl border border-zinc-800/90 bg-zinc-900/80 px-3 py-2.5 text-center backdrop-blur-md"
+          className="flex flex-col items-center justify-center rounded-xl border border-[#27272A] bg-[#141417]/95 px-2.5 py-3.5 text-center sm:px-3 sm:py-4"
         >
-          <div className="text-xl font-black tabular-nums text-amber-400 sm:text-2xl">
+          <div className="font-[family-name:var(--font-display)] text-2xl font-bold leading-none tabular-nums text-[#E5B84B] sm:text-[32px]">
             {String(item.val).padStart(2, "0")}
           </div>
-          <div className="text-[10px] font-semibold tracking-widest text-zinc-400 uppercase">
+          <div className="mt-1.5 text-[10px] font-semibold tracking-[1.2px] text-[#9CA3AF] uppercase sm:text-[11px]">
             {item.label}
           </div>
         </div>
@@ -447,116 +426,166 @@ export default function HomePage() {
     Boolean(eventData?.categories.some((c) => c.tiers.some((t) => t.phases.some((p) => p.requires_access_code))));
   const onlineBookingOpen = Boolean(eventData?.event_setup_confirmed && eventData?.allow_online);
 
+  const venueName = eventData?.venue || "Hyderabad Venue";
+  const venueAddress = eventData?.venue_address || "Hyderabad, Telangana";
+  const vc = eventData?.venue_contact;
+  const hostedBy = vc?.hosted_by || "IGNITE.HYD × EESAREKKADA";
+  const contactPhone = vc?.contact_phone || "+91 63052 77053";
+  const contactEmail = vc?.contact_email || "contact@ignitehyd.in";
+
+  let formattedSchedule = "Dec 31st, 2026 (Thu) • 7:00 PM Onwards";
+  if (vc?.schedule_label?.trim()) {
+    formattedSchedule = vc.schedule_label.trim();
+  } else if (eventData?.start_time) {
+    const dt = new Date(eventData.start_time);
+    if (!Number.isNaN(dt.getTime())) {
+      const datePart = dt.toLocaleDateString("en-IN", {
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+        weekday: "short",
+        timeZone: "Asia/Kolkata",
+      });
+      const timePart = dt.toLocaleTimeString("en-IN", {
+        hour: "numeric",
+        minute: "2-digit",
+        timeZone: "Asia/Kolkata",
+      });
+      formattedSchedule = `${datePart} • ${timePart} Onwards`;
+    }
+  }
+
+  const lat = vc?.latitude?.trim() || "";
+  const lng = vc?.longitude?.trim() || "";
+  const mapEmbedSrc = buildVenueMapEmbedUrl({
+    venue: venueName,
+    venueAddress,
+    mapQuery: vc?.map_query,
+    latitude: lat,
+    longitude: lng,
+  });
+  const directionsUrl = buildVenueDirectionsUrl({
+    venue: venueName,
+    venueAddress,
+    mapQuery: vc?.map_query,
+    latitude: lat,
+    longitude: lng,
+    googleMapsUrl: vc?.google_maps_url,
+  });
+  const telHref = `tel:${contactPhone.replace(/[^\d+]/g, "")}`;
+
   return (
-    <div className="flex min-h-screen flex-col bg-[#050507]">
+    <div className="flex min-h-screen flex-col bg-[#08080A] font-[family-name:var(--font-instrument)] text-[#F4F4F5]">
       <Script src="https://checkout.razorpay.com/v1/checkout.js" strategy="afterInteractive" />
       <SiteHeader />
+      <PromoMarquee />
 
-      {/* HERO SECTION */}
-      <section className="relative overflow-hidden border-b border-zinc-900">
-        <div className="pointer-events-none absolute inset-0">
-          <motion.div
-            animate={{ scale: [1, 1.15, 1], opacity: [0.22, 0.35, 0.22] }}
-            transition={{ duration: 8, repeat: Infinity, ease: "easeInOut" }}
-            className="absolute -top-40 left-1/2 h-[480px] w-[480px] -translate-x-1/2 rounded-full bg-amber-500/20 blur-[120px]"
-          />
-          <motion.div
-            animate={{ scale: [1.1, 0.95, 1.1], opacity: [0.15, 0.28, 0.15] }}
-            transition={{ duration: 10, repeat: Infinity, ease: "easeInOut" }}
-            className="absolute bottom-0 right-0 h-[360px] w-[360px] rounded-full bg-teal-500/15 blur-[110px]"
-          />
-        </div>
+      {/* STITCH HERO SECTION WITH CELEBRATION SPARKLES CANVAS */}
+      <section id="event" className="hero-ambient-glow relative overflow-hidden border-b border-[#27272A] bg-[#08080A]">
+        <NyeSparklesCanvas />
 
-        <div className="relative mx-auto grid max-w-6xl gap-10 px-4 py-12 sm:px-6 lg:grid-cols-12 lg:items-center lg:py-20">
+        <div className="relative z-10 mx-auto grid max-w-7xl gap-10 px-4 py-12 sm:px-6 lg:grid-cols-12 lg:items-center lg:gap-12 lg:py-16">
+          {/* Left Column: Event Info, CTAs & Countdown */}
           <motion.div
-            initial={{ opacity: 0, y: 24 }}
+            initial={false}
             animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.6 }}
-            className="space-y-6 lg:col-span-7"
+            transition={{ duration: 0.4 }}
+            className="flex flex-col items-start gap-6 lg:col-span-7"
           >
-            <div className="inline-flex items-center gap-2 rounded-full border border-amber-500/30 bg-amber-500/10 px-3.5 py-1.5 text-xs font-bold tracking-wider text-amber-300 uppercase">
-              <Zap className="h-3.5 w-3.5" />
-              Dec 31st • Hyderabad&apos;s Flagship NYE
+            <div className="inline-flex items-center gap-2 rounded-full border border-[#4D3915] bg-[#1F170B] px-4 py-1.5 text-[11px] font-semibold tracking-[1.2px] text-[#E5B84B] uppercase">
+              <Zap className="h-3.5 w-3.5 text-[#E5B84B]" />
+              DEC 31ST • HYDERABAD&apos;S FLAGSHIP NYE
             </div>
 
-            <h1 className="text-4xl font-black tracking-tight text-white sm:text-6xl">
-              IGNITE.HYD{" "}
-              <span className="bg-gradient-to-r from-amber-400 via-orange-400 to-amber-200 bg-clip-text text-transparent">
-                2027
-              </span>
+            <h1 className="font-[family-name:var(--font-display)] text-4xl font-extrabold tracking-tight text-[#F4F4F5] sm:text-5xl lg:text-[64px] lg:leading-[68px] lg:tracking-[-1.5px]">
+              IGNITE.HYD <span className="text-[#FFB830]">2027</span>
             </h1>
 
-            <p className="max-w-xl text-base leading-relaxed text-zinc-300 sm:text-lg">
+            <p className="max-w-prose text-base leading-relaxed text-[#D4D4D8] sm:text-[17px] sm:leading-[27px]">
               {eventData?.description ||
-                "Ring in the New Year with electrifying live DJ sets, immersive stage production, curated VIP lounges, and midnight pyrotechnics."}
+                "Ring in the New Year with electrifying live DJ sets, immersive stage production, curated VIP lounges, and midnight pyrotechnics. Enhance The Extraordinary."}
             </p>
 
-            <div className="flex flex-wrap gap-3 text-xs text-zinc-300 sm:text-sm">
-              <div className="flex items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-900/70 px-3.5 py-2">
-                <Calendar className="h-4 w-4 text-amber-400" />
-                31 Dec • 7:00 PM Onwards
+            {/* Metadata Chips */}
+            <div className="flex flex-wrap items-center gap-3 text-[13px] font-medium text-[#F4F4F5]">
+              <div className="inline-flex items-center gap-2 rounded-[10px] border border-[#27272A] bg-[#141417] px-4 py-2">
+                <Calendar className="h-4 w-4 text-[#E5B84B]" />
+                <span>31 Dec • 7:00 PM Onwards</span>
               </div>
-              <div className="flex items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-900/70 px-3.5 py-2">
-                <MapPin className="h-4 w-4 text-teal-400" />
-                {eventData?.venue || "Hyderabad Grand Arena, HITEC City"}
-              </div>
-              <div className="flex items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-900/70 px-3.5 py-2">
-                <ShieldCheck className="h-4 w-4 text-emerald-400" />
-                Instant 1-QR Pass • No Signup
+              <a
+                href="#venue"
+                className="inline-flex items-center gap-2 rounded-[10px] border border-[#27272A] bg-[#141417] px-4 py-2 transition hover:border-[#4D3915]"
+              >
+                <MapPin className="h-4 w-4 text-[#2DD4BF]" />
+                <span>{venueName}</span>
+              </a>
+              <div className="inline-flex items-center gap-2 rounded-[10px] border border-[#27272A] bg-[#141417] px-4 py-2">
+                <ShieldCheck className="h-4 w-4 text-[#34D399]" />
+                <span>Instant 1-QR Pass • No Signup</span>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3 pt-1">
-              <a
-                href="#tickets"
-                className="inline-flex items-center gap-2 rounded-2xl bg-gradient-to-r from-amber-500 to-orange-500 px-7 py-3.5 text-sm font-extrabold text-zinc-950 shadow-xl shadow-amber-500/25 transition hover:brightness-110 active:scale-95"
-              >
-                Book Passes Now
-                <ArrowRight className="h-4 w-4" />
-              </a>
-              <button
-                type="button"
-                suppressHydrationWarning
-                onClick={() => setVerifyModalOpen(true)}
-                className="inline-flex items-center gap-2 rounded-2xl border border-amber-500/40 bg-zinc-900/90 px-5 py-3.5 text-sm font-bold text-amber-300 shadow-lg transition hover:border-amber-400 hover:bg-zinc-800 active:scale-95"
-              >
-                <ShieldCheck className="h-4 w-4 text-amber-400" />
-                Verify Payment &amp; Download Ticket
-              </button>
-              <span className="text-xs font-medium text-zinc-400">
+            {/* CTA Buttons & Micro-copy */}
+            <div className="flex flex-col items-start gap-3">
+              <div className="flex flex-wrap items-center gap-3.5">
+                <a
+                  href="#tickets"
+                  className="btn-book-bloom inline-flex items-center justify-center gap-2 rounded-full bg-[#FF7F00] px-6 py-3 text-[15px] font-semibold text-[#0B0B0D] transition-colors hover:bg-[#FFB830] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5B84B]"
+                >
+                  <span>Book Passes Now</span>
+                  <ArrowRight className="h-4 w-4" />
+                </a>
+                <button
+                  type="button"
+                  suppressHydrationWarning
+                  onClick={() => setVerifyModalOpen(true)}
+                  className="inline-flex items-center justify-center gap-2 rounded-full border border-[#78561A] bg-[#141417] px-6 py-3 text-[15px] font-semibold text-[#E5B84B] transition-colors hover:border-[#E5B84B] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5B84B]"
+                >
+                  <ShieldCheck className="h-4 w-4 text-[#E5B84B]" />
+                  <span>Verify Payment &amp; Download Ticket</span>
+                </button>
+              </div>
+              <span className="text-[13px] font-medium text-[#9CA3AF]">
                 Early Bird pricing live • Limited quota
               </span>
             </div>
 
-            <div className="max-w-md pt-2">
+            <div className="w-full pt-1">
               <CountdownTimer targetIso={eventData?.start_time || "2026-12-31T19:00:00+05:30"} />
             </div>
           </motion.div>
 
+          {/* Right Column: Monogram Showcase Card */}
           <motion.div
-            initial={{ opacity: 0, scale: 0.92 }}
+            initial={false}
             animate={{ opacity: 1, scale: 1 }}
-            transition={{ duration: 0.7, delay: 0.1 }}
+            transition={{ duration: 0.45 }}
             className="lg:col-span-5"
           >
-            <div className="relative overflow-hidden rounded-3xl border border-amber-500/25 bg-black p-6 shadow-2xl shadow-amber-500/10">
-              <img
-                src="/images/ignite-hyd-logo.jpg"
-                alt="IGNITE.HYD — Enhance The Extraordinary"
-                className="mx-auto aspect-square w-full max-w-[320px] rounded-2xl object-contain"
-              />
-              <div className="mt-4 flex items-center justify-between border-t border-zinc-900 pt-4 text-xs">
-                <span className="font-semibold text-zinc-400">Doors Open 7:00 PM</span>
-                <span className="font-bold text-amber-400">Dec 31st • HITEC City</span>
+            <article className="showcase-card-glow flex w-full flex-col justify-between gap-6 rounded-[20px] border border-[#4D3915] bg-[#050507] p-6">
+              <div className="flex flex-col items-center justify-center py-6 sm:py-10">
+                <Image
+                  src="/images/ignite-hyd-logo.jpg"
+                  alt="IGNITE.HYD — Enhance The Extraordinary"
+                  width={320}
+                  height={320}
+                  priority
+                  className="mx-auto aspect-square w-full max-w-[290px] rounded-2xl object-contain"
+                />
               </div>
-            </div>
+
+              <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-[#27272A] pt-4 text-sm">
+                <span className="text-[#9CA3AF]">Doors Open 7:00 PM</span>
+                <span className="truncate font-semibold text-[#E5B84B]">Dec 31st • {venueName}</span>
+              </footer>
+            </article>
           </motion.div>
         </div>
       </section>
 
       {/* EVENT HIGHLIGHTS */}
-      <section id="experience" className="border-b border-zinc-900 bg-zinc-950/60">
-        <div className="mx-auto grid max-w-6xl gap-4 px-4 py-8 sm:grid-cols-3 sm:px-6">
+      <section id="experience" className="border-b border-[#27272A] bg-[#08080A]/90">
+        <div className="mx-auto grid max-w-7xl gap-4 px-4 py-8 sm:grid-cols-3 sm:px-6">
           {[
             {
               icon: Music,
@@ -573,13 +602,9 @@ export default function HomePage() {
               title: "Midnight Countdown Show",
               desc: "Pyrotechnics, confetti drop, and 1-Master-QR express gate entry.",
             },
-          ].map((item, i) => (
-            <motion.div
+          ].map((item) => (
+            <div
               key={item.title}
-              initial={{ opacity: 0, y: 12 }}
-              whileInView={{ opacity: 1, y: 0 }}
-              viewport={{ once: true }}
-              transition={{ duration: 0.4, delay: i * 0.08 }}
               className="flex items-start gap-3.5 rounded-2xl border border-zinc-800/80 bg-zinc-900/40 p-4"
             >
               <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-500/10 text-amber-400">
@@ -589,7 +614,7 @@ export default function HomePage() {
                 <h3 className="text-sm font-bold text-white">{item.title}</h3>
                 <p className="mt-0.5 text-xs leading-relaxed text-zinc-400">{item.desc}</p>
               </div>
-            </motion.div>
+            </div>
           ))}
         </div>
       </section>
@@ -597,7 +622,7 @@ export default function HomePage() {
       {/* TICKET BOOKING SECTION (BOOKMYSHOW STYLE) */}
       <main
         id="tickets"
-        className={`mx-auto w-full max-w-6xl flex-1 px-4 py-12 sm:px-6 ${
+        className={`mx-auto w-full max-w-7xl flex-1 px-4 py-12 sm:px-6 ${
           cartSummary.totalPasses > 0 ? "pb-28" : ""
         }`}
       >
@@ -705,17 +730,14 @@ export default function HomePage() {
 
             {/* Tier Cards */}
             <div className="grid gap-6 md:grid-cols-3">
-              {currentCategory.tiers.map((tier, idx) => {
+              {currentCategory.tiers.map((tier) => {
                 const qty = cart[tier.id] || 0;
                 const phase = tier.active_phase;
                 const isEarlyBird = phase?.phase_type === "EARLY_BIRD";
 
                 return (
-                  <motion.div
+                  <div
                     key={tier.id}
-                    initial={{ opacity: 0, y: 18 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{ duration: 0.35, delay: idx * 0.06 }}
                     className={`relative flex flex-col justify-between rounded-3xl border p-6 transition ${
                       qty > 0
                         ? "border-amber-500/70 bg-zinc-900/90 shadow-xl shadow-amber-500/10"
@@ -781,13 +803,154 @@ export default function HomePage() {
                         </div>
                       )}
                     </div>
-                  </motion.div>
+                  </div>
                 );
               })}
             </div>
           </div>
         )}
       </main>
+
+      {/* VENUE, CONTACT & GOOGLE MAPS SECTION */}
+      <section id="venue" className="border-t border-[#27272A] bg-[#08080A] py-14">
+        <div className="mx-auto grid max-w-7xl gap-6 px-4 sm:px-6 lg:grid-cols-12 lg:items-stretch">
+          {/* Left Details Card */}
+          <div className="flex flex-col justify-between gap-6 rounded-3xl border border-zinc-800/90 bg-zinc-950/90 p-6 shadow-2xl sm:p-7 lg:col-span-5">
+            <div className="space-y-5">
+              {/* Brand Lockup */}
+              <div className="flex items-center gap-3.5 border-b border-zinc-800/80 pb-4">
+                <Image
+                  src="/images/ignite-hyd-logo.jpg"
+                  alt="IGNITE.HYD"
+                  width={44}
+                  height={44}
+                  className="h-11 w-11 shrink-0 rounded-xl border border-amber-500/30 object-cover"
+                />
+                <div className="min-w-0">
+                  <div className="text-[10px] font-bold uppercase tracking-[0.18em] text-amber-400">
+                    Powered &amp; Hosted By
+                  </div>
+                  <div className="truncate text-sm font-black tracking-wide text-white uppercase">
+                    {hostedBy}
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-4">
+                <div>
+                  <div className="text-[10px] font-bold uppercase tracking-[0.18em] text-zinc-400">
+                    Venue Name
+                  </div>
+                  <div className="mt-0.5 text-lg font-extrabold text-white">{venueName}</div>
+                </div>
+
+                <div>
+                  <div className="text-[10px] font-bold uppercase tracking-[0.18em] text-zinc-400">
+                    Location
+                  </div>
+                  <div className="mt-0.5 text-sm font-medium text-zinc-200">{venueAddress}</div>
+                </div>
+
+                <div>
+                  <div className="text-[10px] font-bold uppercase tracking-[0.18em] text-zinc-400">
+                    Event Schedule
+                  </div>
+                  <div className="mt-0.5 text-sm font-semibold text-zinc-100">{formattedSchedule}</div>
+                </div>
+
+                {(contactPhone || contactEmail) && (
+                  <div>
+                    <div className="text-[10px] font-bold uppercase tracking-[0.18em] text-zinc-400">
+                      Contact &amp; Helpline
+                    </div>
+                    {contactPhone && (
+                      <a
+                        href={telHref}
+                        className="mt-0.5 inline-block text-base font-bold tracking-wide text-amber-300 underline decoration-amber-500/40 underline-offset-4 transition hover:text-amber-200"
+                      >
+                        {contactPhone}
+                      </a>
+                    )}
+                    {contactEmail && (
+                      <div className="mt-1">
+                        <a
+                          href={`mailto:${contactEmail}`}
+                          className="text-xs font-medium text-zinc-400 transition hover:text-amber-300"
+                        >
+                          {contactEmail}
+                        </a>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div>
+                  <div className="text-[10px] font-bold uppercase tracking-[0.18em] text-zinc-400">
+                    Ticketing
+                  </div>
+                  <span
+                    className={`mt-1.5 inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-bold ${
+                      onlineBookingOpen
+                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                        : "border-amber-500/30 bg-amber-500/10 text-amber-300"
+                    }`}
+                  >
+                    {onlineBookingOpen ? "Tickets Live Now" : "Tickets Live Soon"}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid gap-2.5 pt-2 sm:grid-cols-2">
+              <a
+                href={directionsUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 px-4 py-3 text-center text-xs font-extrabold text-zinc-950 shadow-lg shadow-amber-500/20 transition hover:brightness-110"
+              >
+                <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                Open Directions in Google Maps
+              </a>
+              {contactPhone ? (
+                <a
+                  href={telHref}
+                  className="inline-flex items-center justify-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900/90 px-4 py-3 text-center text-xs font-bold text-white transition hover:border-amber-500/40 hover:bg-zinc-800"
+                >
+                  <Phone className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                  Call {contactPhone}
+                </a>
+              ) : (
+                <a
+                  href={`mailto:${contactEmail}`}
+                  className="inline-flex items-center justify-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900/90 px-4 py-3 text-center text-xs font-bold text-white transition hover:border-amber-500/40 hover:bg-zinc-800"
+                >
+                  <Mail className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                  Email Support
+                </a>
+              )}
+            </div>
+          </div>
+
+          {/* Right Google Maps Embed Card */}
+          <div className="flex flex-col overflow-hidden rounded-3xl border border-zinc-800/90 bg-zinc-950 shadow-2xl lg:col-span-7">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/90 bg-[#0d0e13] px-4 py-3 text-[11px] font-bold tracking-[0.14em] uppercase">
+              <span className="text-amber-300">Google Maps • {venueName}</span>
+              <span className="font-mono text-zinc-400">
+                {lat && lng ? `${lat}° N, ${lng}° E` : venueAddress}
+              </span>
+            </div>
+            <div className="relative min-h-[380px] flex-1 bg-zinc-900">
+              <iframe
+                title={`Google Maps location for ${venueName}`}
+                src={mapEmbedSrc}
+                loading="lazy"
+                referrerPolicy="no-referrer-when-downgrade"
+                className="h-full min-h-[380px] w-full border-0"
+              />
+            </div>
+          </div>
+        </div>
+      </section>
 
       {/* STICKY BOOKMYSHOW-STYLE BOTTOM CART BAR */}
       <AnimatePresence>

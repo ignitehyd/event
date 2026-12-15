@@ -19,7 +19,14 @@ def _parse_utc_dt(value: Any) -> datetime:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
 
 
-def _create_booking(req: Any, online: bool, actor_id: Optional[str] = None) -> Dict[str, Any]:
+def _create_booking(
+    req: Any,
+    *,
+    channel: str,
+    collect_via_gateway: bool,
+    require_email_otp: bool,
+    actor_id: Optional[str] = None,
+) -> Dict[str, Any]:
     event = db.fetch_one("SELECT * FROM events WHERE id = %s", (req.event_id,))
     if not event or event["status"] not in ("PUBLISHED", "LIVE"):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event is not open for booking.")
@@ -35,12 +42,12 @@ def _create_booking(req: Any, online: bool, actor_id: Optional[str] = None) -> D
     if event.get("booking_close_at") and now > _parse_utc_dt(event["booking_close_at"]):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Ticket booking has closed for this event.")
 
-    allow_booking = event.get("allow_online") if online else event.get("allow_offline")
+    allow_booking = event.get("allow_online") if channel == "ONLINE" else event.get("allow_offline")
     if not allow_booking:
-        channel = "Online" if online else "Offline"
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"{channel} booking is currently disabled for this event.")
+        channel_label = "Online" if channel == "ONLINE" else "Offline"
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"{channel_label} booking is currently disabled for this event.")
 
-    if online:
+    if require_email_otp:
         assert_email_verified_token(req.buyer_email, req.email_verification_token)
 
     requested_quantities: Dict[str, int] = {}
@@ -52,8 +59,9 @@ def _create_booking(req: Any, online: bool, actor_id: Optional[str] = None) -> D
     raw_guest_token = sign_guest_token(booking_id, req.buyer_email)
     guest_token_hash = sha256_hex(raw_guest_token)
 
-    booking_status = "PENDING_PAYMENT" if online else "OFFLINE_PAID"
-    payment_method = "ONLINE" if online else "OFFLINE_CASH"
+    booking_status = "PENDING_PAYMENT" if collect_via_gateway else "OFFLINE_PAID"
+    payment_method = "ONLINE" if collect_via_gateway else "OFFLINE_CASH"
+    email_verified_at = now_iso() if require_email_otp else None
     created_at = now_iso()
     reservation_cutoff_dt = datetime.now(timezone.utc) - timedelta(minutes=15)
     reservation_cutoff = reservation_cutoff_dt.isoformat() if db.use_sqlite else reservation_cutoff_dt
@@ -160,7 +168,7 @@ def _create_booking(req: Any, online: bool, actor_id: Optional[str] = None) -> D
                 }
             )
 
-        if online and conv_cfg.get("enabled", False):
+        if collect_via_gateway and conv_cfg.get("enabled", False):
             fee_val = float(conv_cfg.get("value", 0.0))
             convenience_fee = round(fee_val, 2) if conv_cfg.get("type") == "FLAT" else round(subtotal * (fee_val / 100.0), 2)
         total_amount = round(subtotal + convenience_fee, 2)
@@ -205,7 +213,7 @@ def _create_booking(req: Any, online: bool, actor_id: Optional[str] = None) -> D
                 req.buyer_name.strip(),
                 req.buyer_email.strip().lower(),
                 req.buyer_phone.strip(),
-                now_iso() if online else None,
+                email_verified_at,
                 subtotal,
                 convenience_fee,
                 total_amount,
@@ -246,11 +254,44 @@ def _create_booking(req: Any, online: bool, actor_id: Optional[str] = None) -> D
 
 
 def create_guest_booking(req: CreateBookingRequest) -> Dict[str, Any]:
-    return _create_booking(req, online=True)
+    return _create_booking(
+        req,
+        channel="ONLINE",
+        collect_via_gateway=True,
+        require_email_otp=True,
+    )
 
 
 def create_offline_booking(req: CreateOfflineBookingRequest, staff_id: str) -> Dict[str, Any]:
-    booking = _create_booking(req, online=False, actor_id=staff_id)
+    if req.payment_mode == "ONLINE":
+        booking = _create_booking(
+            req,
+            channel="OFFLINE",
+            collect_via_gateway=True,
+            require_email_otp=False,
+            actor_id=staff_id,
+        )
+        db.execute(
+            """
+            INSERT INTO audit_logs (id, actor_id, action, entity_type, entity_id, metadata)
+            VALUES (%s, %s, 'OFFLINE_ONLINE_BOOKING_CREATED', 'BOOKING', %s, %s)
+            """,
+            (
+                str(uuid.uuid4()),
+                staff_id,
+                booking["booking_id"],
+                json.dumps({"booking_ref": booking["booking_ref"], "total_amount": booking["total_amount"]}),
+            ),
+        )
+        return {**booking, "payment_mode": "ONLINE"}
+
+    booking = _create_booking(
+        req,
+        channel="OFFLINE",
+        collect_via_gateway=False,
+        require_email_otp=False,
+        actor_id=staff_id,
+    )
     ticket = issue_master_ticket_for_booking(booking["booking_id"])
     booking_record = db.fetch_one("SELECT * FROM bookings WHERE id = %s", (booking["booking_id"],))
     booking_record["raw_guest_token"] = booking["guest_token"]
@@ -267,4 +308,4 @@ def create_offline_booking(req: CreateOfflineBookingRequest, staff_id: str) -> D
             json.dumps({"booking_ref": booking["booking_ref"], "total_amount": booking["total_amount"]}),
         ),
     )
-    return {**booking, "ticket_id": ticket["id"], "ticket_code": ticket["ticket_code"]}
+    return {**booking, "payment_mode": "CASH", "ticket_id": ticket["id"], "ticket_code": ticket["ticket_code"]}

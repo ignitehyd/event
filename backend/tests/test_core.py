@@ -1036,6 +1036,14 @@ def test_admin_bootstrap_returns_full_payload_and_respects_event_scope(client: T
     assert "pricing_phases" in payload
     assert "settings" in payload
     assert "bookings" in payload
+    if payload["bookings"]:
+        first_booking = payload["bookings"][0]
+        assert "tier_summary" in first_booking
+        assert "tier_names" in first_booking
+        assert "category_codes" in first_booking
+    csv_res = client.get(f"/api/v1/admin/reports/bookings/csv?event_id={EVENT_ID}", headers=sa_headers)
+    assert csv_res.status_code == 200
+    assert "Pass Tiers" in csv_res.text.splitlines()[0]
     assert "finance" in payload
     assert "staff" in payload
 
@@ -1169,3 +1177,128 @@ def test_self_service_payment_recovery_verifies_otp_and_issues_missing_ticket(cl
     )
     assert missing.status_code == 200
     assert missing.json()["status"] == "NOT_FOUND"
+
+
+def test_offline_sales_supports_cash_and_online_razorpay_gateway(client: TestClient, monkeypatch):
+    collector_id = assign_test_staff("OFFLINE_COLLECTOR")
+    headers = {"X-Test-User-Roles": "OFFLINE_COLLECTOR", "X-Test-User-Id": collector_id}
+    monkeypatch.setattr(payment_service, "queue_and_send_ticket_email", lambda *_args, **_kwargs: "outbox-ok")
+    monkeypatch.setattr(booking_service, "queue_and_send_ticket_email", lambda *_args, **_kwargs: "outbox-cash")
+
+    # 1. Cash mode -> direct OFFLINE_PAID booking + immediate ticket
+    cash_res = client.post(
+        "/api/v1/offline/registrations",
+        headers=headers,
+        json={
+            "event_id": EVENT_ID,
+            "buyer_name": "Walkup Cash Buyer",
+            "buyer_email": "cash-desk@example.com",
+            "buyer_phone": "9876543210",
+            "payment_mode": "CASH",
+            "items": [{"tier_id": STD_SINGLE_TIER_ID, "quantity": 1}],
+        },
+    )
+    assert cash_res.status_code == 200
+    cash_data = cash_res.json()
+    assert cash_data["status"] == "OFFLINE_PAID"
+    assert cash_data["payment_mode"] == "CASH"
+    assert cash_data["convenience_fee"] == 0.0
+    assert "ticket_id" in cash_data
+
+    # 2. Online mode -> PENDING_PAYMENT booking without ticket until Razorpay completes
+    online_res = client.post(
+        "/api/v1/offline/registrations",
+        headers=headers,
+        json={
+            "event_id": EVENT_ID,
+            "buyer_name": "Walkup UPI Buyer",
+            "buyer_email": "upi-desk@example.com",
+            "buyer_phone": "9876543211",
+            "payment_mode": "ONLINE",
+            "items": [{"tier_id": STD_SINGLE_TIER_ID, "quantity": 1}],
+        },
+    )
+    assert online_res.status_code == 200
+    online_data = online_res.json()
+    assert online_data["status"] == "PENDING_PAYMENT"
+    assert online_data["payment_mode"] == "ONLINE"
+    assert "ticket_id" not in online_data
+
+    class FakeOrderApi:
+        def create(self, payload: dict):
+            return {"id": "order_offline_online_1", "amount": payload["amount"], "currency": "INR"}
+
+    class FakeGatewayClient:
+        order = FakeOrderApi()
+
+    monkeypatch.setattr(payment_service, "_get_razorpay_client", lambda: FakeGatewayClient())
+    monkeypatch.setattr(settings, "RAZORPAY_KEY_ID", "rzp_test_offline")
+    monkeypatch.setattr(settings, "RAZORPAY_KEY_SECRET", "offline_secret")
+
+    order_res = client.post(
+        "/api/v1/payments/create-order",
+        json={"booking_id": online_data["booking_id"], "guest_token": online_data["guest_token"]},
+    )
+    assert order_res.status_code == 200
+    assert order_res.json()["order_id"] == "order_offline_online_1"
+
+    payment_id = "pay_offline_online_1"
+    sig = hmac.new(
+        b"offline_secret",
+        f"order_offline_online_1|{payment_id}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    verify_res = client.post(
+        "/api/v1/payments/verify",
+        json={
+            "booking_id": online_data["booking_id"],
+            "guest_token": online_data["guest_token"],
+            "razorpay_order_id": "order_offline_online_1",
+            "razorpay_payment_id": payment_id,
+            "razorpay_signature": sig,
+        },
+    )
+    assert verify_res.status_code == 200
+    assert verify_res.json()["verified"] is True
+    assert "ticket_id" in verify_res.json()
+    updated_booking = db.fetch_one("SELECT status FROM bookings WHERE id = %s", (online_data["booking_id"],))
+    assert updated_booking["status"] == "PAID"
+
+
+def test_admin_updates_venue_map_and_contact_details(client: TestClient):
+    admin_headers = {"X-Test-User-Roles": "ADMIN", "X-Test-User-Id": assign_test_staff("ADMIN")}
+
+    res = client.put(
+        f"/api/v1/admin/events/{EVENT_ID}/venue-contact",
+        headers=admin_headers,
+        json={
+            "venue": "Edulakanti Ram Reddy Gardens",
+            "venue_address": "Near L.B Nagar, Hyderabad, Telangana",
+            "hosted_by": "IGNITE.HYD × EESAREKKADA",
+            "contact_phone": "+91 63052 77053",
+            "contact_email": "help@ignitehyd.in",
+            "schedule_label": "Dec 31st, 2026 (Thu) • 6:00 PM Golden Hour / 7:00 PM Onwards",
+            "map_query": "Edulakanti Ram Reddy Gardens, LB Nagar, Hyderabad",
+            "latitude": "17.3374",
+            "longitude": "78.5435",
+            "google_maps_url": "https://maps.google.com/?q=17.3374,78.5435",
+        },
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["event"]["venue"] == "Edulakanti Ram Reddy Gardens"
+    assert body["venue_contact"]["contact_phone"] == "+91 63052 77053"
+    assert body["venue_contact"]["latitude"] == "17.3374"
+
+    # Public catalog reflects updated venue, map, and contact details without pausing setup_confirmed
+    catalog = client.get("/api/v1/events/ignite-hyd-nye").json()
+    assert catalog["event_setup_confirmed"] is True
+    assert catalog["venue"] == "Edulakanti Ram Reddy Gardens"
+    assert catalog["venue_address"] == "Near L.B Nagar, Hyderabad, Telangana"
+    assert catalog["venue_contact"]["contact_phone"] == "+91 63052 77053"
+    assert catalog["venue_contact"]["longitude"] == "78.5435"
+
+    # Staff bootstrap includes updated venue_contact under settings
+    boot = client.get(f"/api/v1/admin/bootstrap?event_id={EVENT_ID}", headers=admin_headers)
+    assert boot.status_code == 200
+    assert boot.json()["settings"]["venue_contact"]["contact_email"] == "help@ignitehyd.in"

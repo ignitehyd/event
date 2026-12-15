@@ -9,7 +9,7 @@ from app.services.email_service import (
     prepare_validation_email,
     queue_and_send_validation_email,
 )
-from app.services.pricing_service import invalidate_event_catalog_cache
+from app.services.pricing_service import invalidate_event_catalog_cache, resolve_venue_contact
 from app.utils.security import generate_ticket_code, now_iso, sha256_hex, sign_qr_token, verify_qr_token
 
 
@@ -86,7 +86,8 @@ def get_ticket_for_guest(ticket_id: str, guest_token: Optional[str]) -> Dict[str
         SELECT t.*, b.booking_ref, b.buyer_name, b.buyer_email, b.buyer_phone,
                b.total_amount, b.guest_token_hash, b.email_guest_token_hash,
                e.title AS event_title,
-               e.venue AS event_venue, e.start_time AS event_start_time
+               e.venue AS event_venue, e.venue_address AS event_venue_address,
+               e.start_time AS event_start_time
         FROM tickets t
         JOIN bookings b ON b.id = t.booking_id
         JOIN events e ON e.id = t.event_id
@@ -123,10 +124,16 @@ def get_ticket_for_guest(ticket_id: str, guest_token: Optional[str]) -> Dict[str
         "SELECT headcount_entered, method, gate_location, scanned_at FROM gate_checkins WHERE ticket_id = %s ORDER BY scanned_at DESC",
         (ticket_id,),
     )
+    vc_rows = db.fetch_all(
+        "SELECT key, value FROM system_settings WHERE key IN (%s, %s)",
+        ("venue_contact", f"venue_contact:{ticket['event_id']}"),
+    )
+    vc_map = {row["key"]: row["value"] for row in vc_rows}
     ticket.pop("guest_token_hash", None)
     ticket.pop("email_guest_token_hash", None)
     ticket["items"] = items
     ticket["checkins"] = checkins
+    ticket["venue_contact"] = resolve_venue_contact(vc_map, ticket["event_id"])
     return ticket
 
 
