@@ -10,6 +10,7 @@ import { apiFetch } from "@/lib/api";
 import { supabase } from "@/lib/supabase";
 import { getStaffLandingPath } from "@/lib/staff-navigation";
 import { playFeedbackSound } from "@/lib/sound";
+import { useWakeLock } from "@/lib/use-wake-lock";
 
 interface FoodTicket {
   ticket_id: string;
@@ -46,6 +47,7 @@ export default function FoodScannerPage() {
   const [sessionClaimed, setSessionClaimed] = useState(0);
   const [lastLatencyMs, setLastLatencyMs] = useState<number | null>(null);
   const scanner = useRef<Html5Qrcode | null>(null);
+  useWakeLock(cameraActive);
 
   useEffect(() => {
     let active = true;

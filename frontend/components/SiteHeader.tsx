@@ -2,7 +2,7 @@
 
 import Image from "next/image";
 import Link from "next/link";
-import { LifeBuoy, Sparkles, Ticket } from "lucide-react";
+import { Sparkles, Ticket } from "lucide-react";
 
 export function SiteHeader() {
   return (
@@ -47,14 +47,6 @@ export function SiteHeader() {
         </nav>
 
         <div className="flex shrink-0 items-center gap-2">
-          <Link
-            href="/support"
-            aria-label="Support and FAQs"
-            className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 text-[11px] font-bold text-slate-800 shadow-xs transition hover:border-amber-500 hover:text-amber-700 sm:min-h-10 sm:px-3.5 sm:text-xs"
-          >
-            <LifeBuoy aria-hidden="true" className="h-3.5 w-3.5 text-amber-600" />
-            <span className="hidden sm:inline">Support</span>
-          </Link>
           <Link
             href="/#tickets"
             aria-label="Choose ticket passes"

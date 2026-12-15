@@ -1,9 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowRight, KeyRound, LockKeyhole, ShieldCheck } from "lucide-react";
 import { StaffHeader } from "@/components/StaffHeader";
+import { StaffInstallPrompt } from "@/components/StaffInstallPrompt";
 import { supabase } from "@/lib/supabase";
 import { apiFetch } from "@/lib/api";
 import { getStaffLandingPath } from "@/lib/staff-navigation";
@@ -14,6 +15,27 @@ export default function StaffLoginPage() {
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    supabase.auth
+      .getSession()
+      .then(async ({ data }) => {
+        if (!active || !data.session?.access_token) return;
+        const me = await apiFetch<{ roles?: string[] }>("/auth/me", {}, data.session.access_token);
+        if (!active) return;
+        const destination = getStaffLandingPath(me.roles || []);
+        if (destination !== "/auth/login") {
+          router.replace(destination);
+        }
+      })
+      .catch(() => {
+        // Stay on login screen if session expired or network unavailable
+      });
+    return () => {
+      active = false;
+    };
+  }, [router]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -112,6 +134,10 @@ export default function StaffLoginPage() {
                 Role permissions are checked by the event access service after authentication.
               </p>
             </form>
+
+            <div className="mt-6">
+              <StaffInstallPrompt />
+            </div>
           </section>
         </div>
       </main>

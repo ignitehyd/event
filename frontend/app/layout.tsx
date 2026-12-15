@@ -1,5 +1,6 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { DM_Sans, Instrument_Sans, Playfair_Display, Wix_Madefor_Display } from "next/font/google";
+import { PwaRegistrar } from "@/components/PwaRegistrar";
 import "./globals.css";
 
 const dmSans = DM_Sans({ subsets: ["latin"], variable: "--font-dm-sans", display: "swap" });
@@ -21,10 +22,29 @@ const instrumentSans = Instrument_Sans({
   display: "swap",
 });
 
+export const viewport: Viewport = {
+  themeColor: "#17221e",
+  width: "device-width",
+  initialScale: 1,
+};
+
 export const metadata: Metadata = {
   title: "IGNITE.HYD — New Year's Eve Experience",
   description:
     "Discover the IGNITE.HYD New Year's Eve event in Hyderabad. Confirmed event details and ticket availability are published here.",
+  manifest: "/manifest.json",
+  icons: {
+    icon: [
+      { url: "/icon-192.png", sizes: "192x192", type: "image/png" },
+      { url: "/icon-512.png", sizes: "512x512", type: "image/png" },
+    ],
+    apple: "/apple-icon.png",
+  },
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: "black-translucent",
+    title: "IGNITE Staff",
+  },
 };
 
 export default function RootLayout({
@@ -39,6 +59,7 @@ export default function RootLayout({
       className={`${dmSans.variable} ${playfairDisplay.variable} ${wixMadeforDisplay.variable} ${instrumentSans.variable}`}
     >
       <body className="min-h-screen antialiased selection:bg-amber-200 selection:text-slate-950">
+        <PwaRegistrar />
         {children}
       </body>
     </html>

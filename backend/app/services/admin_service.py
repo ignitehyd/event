@@ -458,7 +458,7 @@ def get_dashboard_metrics(event_id: Optional[str] = None, conn: Any = None) -> D
 def attach_booking_tiers(bookings: List[Dict[str, Any]], conn: Any = None) -> List[Dict[str, Any]]:
     if not bookings:
         return bookings
-    booking_ids = [b["id"] for b in bookings if b.get("id")]
+    booking_ids = list(dict.fromkeys(b["id"] for b in bookings if b.get("id")))
     if not booking_ids:
         return bookings
     placeholders = ", ".join("%s" for _ in booking_ids)
@@ -488,38 +488,122 @@ def attach_booking_tiers(bookings: List[Dict[str, Any]], conn: Any = None) -> Li
     return bookings
 
 
-def export_bookings_csv(event_id: Optional[str] = None, offline_only: bool = False) -> str:
-    filters = []
-    params: list = []
+def _build_export_sql_filters(
+    *,
+    event_id: Optional[str] = None,
+    event_col: str = "b.event_id",
+    offline_only: bool = False,
+    booking_status: Optional[str] = None,
+    gate_status: Optional[str] = None,
+    food_status: Optional[str] = None,
+) -> tuple[str, tuple]:
+    filters: list[str] = []
+    params: list[Any] = []
     if event_id:
-        filters.append("b.event_id = %s")
+        filters.append(f"{event_col} = %s")
         params.append(event_id)
     if offline_only:
         filters.append("b.payment_method = 'OFFLINE_CASH'")
+    status_val = (booking_status or "").strip()
+    if status_val and status_val != "ALL":
+        filters.append("b.status = %s")
+        params.append(status_val)
+    gate_val = (gate_status or "").strip().upper()
+    if gate_val == "VALIDATED":
+        filters.append("COALESCE(t.admits_used, 0) > 0")
+    elif gate_val == "PENDING":
+        filters.append("COALESCE(t.admits_used, 0) <= 0")
+    food_val = (food_status or "").strip().upper()
+    if food_val == "REDEEMED":
+        filters.append("COALESCE(t.food_claimed, 0) > 0")
+    elif food_val == "PENDING":
+        filters.append("COALESCE(t.food_claimed, 0) <= 0")
     where = f"WHERE {' AND '.join(filters)}" if filters else ""
+    return where, tuple(params)
+
+
+def _filter_export_rows(
+    rows: List[Dict[str, Any]],
+    *,
+    search: Optional[str] = None,
+    tier_filter: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    needle = (search or "").strip().lower()
+    tier = (tier_filter or "").strip()
+    if not needle and (not tier or tier == "ALL"):
+        return rows
+    filtered: List[Dict[str, Any]] = []
+    for row in rows:
+        if needle:
+            haystack = (
+                row.get("booking_ref"),
+                row.get("buyer_name"),
+                row.get("buyer_email"),
+                row.get("buyer_phone"),
+                row.get("ticket_code"),
+                row.get("status"),
+                row.get("tier_summary"),
+            )
+            if not any(needle in str(val or "").lower() for val in haystack):
+                continue
+        if tier and tier != "ALL":
+            if tier.startswith("CAT:"):
+                if tier[4:] not in (row.get("category_codes") or []):
+                    continue
+            elif tier.startswith("TIER:"):
+                if tier[5:] not in (row.get("tier_names") or []):
+                    continue
+        filtered.append(row)
+    return filtered
+
+
+def export_bookings_csv(
+    event_id: Optional[str] = None,
+    offline_only: bool = False,
+    search: Optional[str] = None,
+    booking_status: Optional[str] = None,
+    tier_filter: Optional[str] = None,
+    gate_status: Optional[str] = None,
+    food_status: Optional[str] = None,
+) -> str:
+    where, params = _build_export_sql_filters(
+        event_id=event_id,
+        event_col="b.event_id",
+        offline_only=offline_only,
+        booking_status=booking_status,
+        gate_status=gate_status,
+        food_status=food_status,
+    )
     rows = db.fetch_all(
         f"""
         SELECT b.id, b.booking_ref, b.buyer_name, b.buyer_email, b.buyer_phone,
                b.subtotal_amount, b.convenience_fee, b.total_amount, b.status,
-               t.ticket_code, t.admits_total, t.admits_used, b.created_at
+               t.ticket_code, t.admits_total, t.admits_used, t.food_claimed, b.created_at
         FROM bookings b
         LEFT JOIN tickets t ON t.booking_id = b.id
         {where}
         ORDER BY b.created_at DESC
         """,
-        tuple(params),
+        params,
     )
     attach_booking_tiers(rows)
+    rows = _filter_export_rows(rows, search=search, tier_filter=tier_filter)
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["Booking Ref", "Name", "Email", "Phone", "Pass Tiers", "Subtotal", "Fee", "Total", "Status", "Ticket Code", "Admits Total", "Admits Used", "Created At"])
+    writer.writerow([
+        "Booking Ref", "Name", "Email", "Phone", "Pass Tiers", "Subtotal", "Fee", "Total", "Status",
+        "Ticket Code", "Admits Total", "Admits Used", "Gate Validated", "Food Claimed", "Food Redeemed", "Created At",
+    ])
     for r in rows:
+        admits_used = int(r.get("admits_used") or 0)
+        food_claimed = int(r.get("food_claimed") or 0)
         writer.writerow([
             _spreadsheet_safe(r["booking_ref"]), _spreadsheet_safe(r["buyer_name"]),
             _spreadsheet_safe(r["buyer_email"]), _spreadsheet_safe(r["buyer_phone"]),
             _spreadsheet_safe(r.get("tier_summary") or ""),
             r["subtotal_amount"], r["convenience_fee"], r["total_amount"], r["status"],
-            r.get("ticket_code") or "", r.get("admits_total") or 0, r.get("admits_used") or 0, r["created_at"],
+            r.get("ticket_code") or "", r.get("admits_total") or 0, admits_used,
+            "YES" if admits_used > 0 else "NO", food_claimed, "YES" if food_claimed > 0 else "NO", r["created_at"],
         ])
     return output.getvalue()
 
@@ -530,12 +614,25 @@ def _spreadsheet_safe(value: Any) -> Any:
     return value
 
 
-def export_food_checkins_csv(event_id: Optional[str] = None) -> str:
-    where = "WHERE fc.event_id = %s" if event_id else ""
-    params = (event_id,) if event_id else ()
+def export_food_checkins_csv(
+    event_id: Optional[str] = None,
+    search: Optional[str] = None,
+    booking_status: Optional[str] = None,
+    tier_filter: Optional[str] = None,
+    gate_status: Optional[str] = None,
+    food_status: Optional[str] = None,
+) -> str:
+    where, params = _build_export_sql_filters(
+        event_id=event_id,
+        event_col="fc.event_id",
+        booking_status=booking_status,
+        gate_status=gate_status,
+        food_status=food_status,
+    )
     rows = db.fetch_all(
         f"""
-        SELECT b.booking_ref, b.buyer_name, t.ticket_code, fc.quantity, fc.method,
+        SELECT b.id, b.booking_ref, b.buyer_name, b.buyer_email, b.buyer_phone, b.status,
+               t.ticket_code, fc.quantity, fc.method,
                fc.counter, fc.claimed_at, sp.full_name AS staff_name
         FROM food_checkins fc
         JOIN tickets t ON t.id = fc.ticket_id
@@ -546,6 +643,8 @@ def export_food_checkins_csv(event_id: Optional[str] = None) -> str:
         """,
         params,
     )
+    attach_booking_tiers(rows)
+    rows = _filter_export_rows(rows, search=search, tier_filter=tier_filter)
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow(["Booking Ref", "Buyer", "Ticket Code", "Quantity", "Method", "Counter", "Claimed At", "Staff"])
@@ -585,7 +684,7 @@ def list_attendee_report(event_id: str, limit: int, offset: int, search: Optiona
             f"""
             SELECT b.id AS booking_id, b.booking_ref, b.buyer_name, b.buyer_email, b.buyer_phone,
                    b.status AS booking_status, b.payment_method, b.total_amount, b.created_at,
-                   t.id AS ticket_id, t.ticket_code, t.admits_total, t.admits_used, t.status AS ticket_status,
+                   t.id AS ticket_id, t.ticket_code, t.admits_total, t.admits_used, t.food_claimed, t.status AS ticket_status,
                    COUNT(*) OVER() AS total_count
             FROM bookings b
             LEFT JOIN tickets t ON t.booking_id = b.id
@@ -1102,7 +1201,7 @@ def _get_admin_bootstrap_pg(
                 SELECT b.id, b.booking_ref, b.event_id, b.buyer_name, b.buyer_email, b.buyer_phone,
                        b.email_verified_at, b.subtotal_amount, b.convenience_fee, b.total_amount,
                        b.status, b.payment_method, b.created_by_staff_id, b.created_at, b.updated_at,
-                       t.id AS ticket_id, t.ticket_code, t.admits_total, t.admits_used, t.status AS ticket_status,
+                       t.id AS ticket_id, t.ticket_code, t.admits_total, t.admits_used, t.food_claimed, t.status AS ticket_status,
                        COALESCE((
                            SELECT STRING_AGG(bi.quantity || 'x ' || tt.name, ', ' ORDER BY tc.display_order, tt.display_order)
                            FROM booking_items bi
@@ -1351,7 +1450,7 @@ def get_admin_bootstrap(staff: Dict[str, Any], requested_event_id: Optional[str]
         bookings = db.query_all(
             conn,
             """
-            SELECT b.*, t.id AS ticket_id, t.ticket_code, t.admits_total, t.admits_used, t.status AS ticket_status
+            SELECT b.*, t.id AS ticket_id, t.ticket_code, t.admits_total, t.admits_used, t.food_claimed, t.status AS ticket_status
             FROM bookings b
             LEFT JOIN tickets t ON t.booking_id = b.id
             WHERE b.event_id = %s

@@ -9,6 +9,7 @@ import { supabase } from "@/lib/supabase";
 import { apiFetch } from "@/lib/api";
 import { getStaffLandingPath } from "@/lib/staff-navigation";
 import { playFeedbackSound } from "@/lib/sound";
+import { useWakeLock } from "@/lib/use-wake-lock";
 
 interface StaffEventOption {
   id: string;
@@ -48,6 +49,7 @@ export default function GateScannerPage() {
   const [sessionAdmitted, setSessionAdmitted] = useState(0);
   const [lastLatencyMs, setLastLatencyMs] = useState<number | null>(null);
   const scannerRef = useRef<Html5Qrcode | null>(null);
+  useWakeLock(cameraActive);
 
   useEffect(() => {
     let active = true;

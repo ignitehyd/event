@@ -888,6 +888,9 @@ def test_finance_reports_and_settlement_ledger_are_event_scoped_and_audited(clie
     assert attendees.status_code == gate.status_code == food.status_code == summary.status_code == 200
     assert attendees.json()["total"] == 1
     assert attendees.json()["attendees"][0]["buyer_email"] == "reports-only@example.com"
+    assert "ticket_code" in attendees.json()["attendees"][0]
+    assert "admits_used" in attendees.json()["attendees"][0]
+    assert "food_claimed" in attendees.json()["attendees"][0]
     assert gate.json()["gate_entries"][0]["gate_location"] == "North Gate"
     assert food.json()["food_claims"][0]["quantity"] == 2
     assert summary.json()["offline_revenue"] >= 800
@@ -1041,9 +1044,19 @@ def test_admin_bootstrap_returns_full_payload_and_respects_event_scope(client: T
         assert "tier_summary" in first_booking
         assert "tier_names" in first_booking
         assert "category_codes" in first_booking
+        assert "ticket_code" in first_booking
+        assert "admits_used" in first_booking
+        assert "food_claimed" in first_booking
+    bookings_res = client.get(f"/api/v1/admin/bookings?event_id={EVENT_ID}", headers=sa_headers)
+    assert bookings_res.status_code == 200
+    if bookings_res.json()["bookings"]:
+        assert "food_claimed" in bookings_res.json()["bookings"][0]
     csv_res = client.get(f"/api/v1/admin/reports/bookings/csv?event_id={EVENT_ID}", headers=sa_headers)
     assert csv_res.status_code == 200
-    assert "Pass Tiers" in csv_res.text.splitlines()[0]
+    csv_header = csv_res.text.splitlines()[0]
+    assert "Pass Tiers" in csv_header
+    assert "Gate Validated" in csv_header
+    assert "Food Redeemed" in csv_header
     assert "finance" in payload
     assert "staff" in payload
 
@@ -1302,3 +1315,157 @@ def test_admin_updates_venue_map_and_contact_details(client: TestClient):
     boot = client.get(f"/api/v1/admin/bootstrap?event_id={EVENT_ID}", headers=admin_headers)
     assert boot.status_code == 200
     assert boot.json()["settings"]["venue_contact"]["contact_email"] == "help@ignitehyd.in"
+
+
+def test_csv_exports_respect_booking_filters(client: TestClient):
+    sa_headers = {"X-Test-User-Roles": "SUPER_ADMIN", "X-Test-User-Id": assign_test_staff("SUPER_ADMIN")}
+    vip_tier = db.fetch_one(
+        """
+        SELECT tt.id, tt.name, tpp.id AS phase_id
+        FROM ticket_tiers tt
+        JOIN ticket_categories tc ON tc.id = tt.category_id
+        JOIN tier_pricing_phases tpp ON tpp.tier_id = tt.id
+        WHERE tc.event_id = %s AND tc.code = 'VIP'
+        LIMIT 1
+        """,
+        (EVENT_ID,),
+    )
+    std_tier = db.fetch_one(
+        """
+        SELECT tt.id, tt.name, tpp.id AS phase_id
+        FROM ticket_tiers tt
+        JOIN ticket_categories tc ON tc.id = tt.category_id
+        JOIN tier_pricing_phases tpp ON tpp.tier_id = tt.id
+        WHERE tc.event_id = %s AND tc.code = 'STANDARD'
+        LIMIT 1
+        """,
+        (EVENT_ID,),
+    )
+    assert vip_tier and std_tier
+
+    b_vip_cash = str(uuid.uuid4())
+    b_std_online = str(uuid.uuid4())
+    b_std_pending = str(uuid.uuid4())
+    t_vip_cash = str(uuid.uuid4())
+    t_std_online = str(uuid.uuid4())
+
+    # 1) OFFLINE_PAID VIP booking: gate validated & food redeemed
+    db.execute(
+        """
+        INSERT INTO bookings (
+            id, booking_ref, event_id, buyer_name, buyer_email, buyer_phone,
+            subtotal_amount, convenience_fee, total_amount, status, payment_method, guest_token_hash
+        ) VALUES (%s, %s, %s, 'Export VIP Cash', 'export-vip@example.com', '9000000001', 1500, 0, 1500, 'OFFLINE_PAID', 'OFFLINE_CASH', 'exp-tok-1')
+        """,
+        (b_vip_cash, "EXP-VIP-01", EVENT_ID),
+    )
+    db.execute(
+        """
+        INSERT INTO booking_items (id, booking_id, tier_id, pricing_phase_id, quantity, unit_price, line_total)
+        VALUES (%s, %s, %s, %s, 1, 1500, 1500)
+        """,
+        (str(uuid.uuid4()), b_vip_cash, vip_tier["id"], vip_tier["phase_id"]),
+    )
+    db.execute(
+        """
+        INSERT INTO tickets (id, event_id, booking_id, tier_id, ticket_code, qr_token, admits_total, admits_used, food_claimed, status)
+        VALUES (%s, %s, %s, %s, '910001', 'exp-qr-1', 1, 1, 1, 'GATE_VALIDATED')
+        """,
+        (t_vip_cash, EVENT_ID, b_vip_cash, vip_tier["id"]),
+    )
+    db.execute(
+        """
+        INSERT INTO food_checkins (id, ticket_id, event_id, quantity, method, counter)
+        VALUES (%s, %s, %s, 1, 'CODE', 'Counter A')
+        """,
+        (str(uuid.uuid4()), t_vip_cash, EVENT_ID),
+    )
+
+    # 2) PAID STANDARD online booking: gate pending & food pending
+    db.execute(
+        """
+        INSERT INTO bookings (
+            id, booking_ref, event_id, buyer_name, buyer_email, buyer_phone,
+            subtotal_amount, convenience_fee, total_amount, status, payment_method, guest_token_hash
+        ) VALUES (%s, %s, %s, 'Export Std Online', 'export-std@example.com', '9000000002', 800, 20, 820, 'PAID', 'ONLINE', 'exp-tok-2')
+        """,
+        (b_std_online, "EXP-STD-02", EVENT_ID),
+    )
+    db.execute(
+        """
+        INSERT INTO booking_items (id, booking_id, tier_id, pricing_phase_id, quantity, unit_price, line_total)
+        VALUES (%s, %s, %s, %s, 1, 800, 800)
+        """,
+        (str(uuid.uuid4()), b_std_online, std_tier["id"], std_tier["phase_id"]),
+    )
+    db.execute(
+        """
+        INSERT INTO tickets (id, event_id, booking_id, tier_id, ticket_code, qr_token, admits_total, admits_used, food_claimed, status)
+        VALUES (%s, %s, %s, %s, '910002', 'exp-qr-2', 1, 0, 0, 'ISSUED')
+        """,
+        (t_std_online, EVENT_ID, b_std_online, std_tier["id"]),
+    )
+
+    # 3) PENDING_PAYMENT STANDARD booking: no ticket yet
+    db.execute(
+        """
+        INSERT INTO bookings (
+            id, booking_ref, event_id, buyer_name, buyer_email, buyer_phone,
+            subtotal_amount, convenience_fee, total_amount, status, payment_method, guest_token_hash
+        ) VALUES (%s, %s, %s, 'Export Pending Pay', 'export-pend@example.com', '9000000003', 800, 20, 820, 'PENDING_PAYMENT', 'ONLINE', 'exp-tok-3')
+        """,
+        (b_std_pending, "EXP-PND-03", EVENT_ID),
+    )
+    db.execute(
+        """
+        INSERT INTO booking_items (id, booking_id, tier_id, pricing_phase_id, quantity, unit_price, line_total)
+        VALUES (%s, %s, %s, %s, 1, 800, 800)
+        """,
+        (str(uuid.uuid4()), b_std_pending, std_tier["id"], std_tier["phase_id"]),
+    )
+
+    # Filter bookings CSV by status + tier + gate + food + search
+    r_vip = client.get(
+        f"/api/v1/admin/reports/bookings/csv?event_id={EVENT_ID}&booking_status=OFFLINE_PAID&tier_filter=CAT:VIP&gate_status=VALIDATED&food_status=REDEEMED&search=910001",
+        headers=sa_headers,
+    )
+    assert r_vip.status_code == 200
+    vip_lines = r_vip.text.strip().splitlines()
+    assert len(vip_lines) == 2
+    assert "EXP-VIP-01" in vip_lines[1]
+
+    # Filter bookings CSV by PENDING_PAYMENT + gate PENDING + food PENDING
+    r_pending = client.get(
+        f"/api/v1/admin/reports/bookings/csv?event_id={EVENT_ID}&booking_status=PENDING_PAYMENT&tier_filter=CAT:STANDARD&gate_status=PENDING&food_status=PENDING&search=EXP-PND-03",
+        headers=sa_headers,
+    )
+    assert r_pending.status_code == 200
+    pending_lines = r_pending.text.strip().splitlines()
+    assert len(pending_lines) == 2
+    assert "EXP-PND-03" in pending_lines[1]
+
+    # Cash sales CSV respects tier/gate/food filters too
+    r_cash_std = client.get(
+        f"/api/v1/admin/reports/bookings/csv?event_id={EVENT_ID}&offline_only=true&tier_filter=CAT:VIP&search=EXP-VIP-01",
+        headers=sa_headers,
+    )
+    assert r_cash_std.status_code == 200
+    assert "EXP-VIP-01" in r_cash_std.text
+    assert "EXP-STD-02" not in r_cash_std.text
+
+    # Food claims CSV respects booking_status, tier_filter, gate_status, food_status, and search
+    r_food_vip = client.get(
+        f"/api/v1/admin/reports/food-checkins/csv?event_id={EVENT_ID}&booking_status=OFFLINE_PAID&tier_filter=CAT:VIP&gate_status=VALIDATED&food_status=REDEEMED&search=EXP-VIP-01",
+        headers=sa_headers,
+    )
+    assert r_food_vip.status_code == 200
+    food_lines = r_food_vip.text.strip().splitlines()
+    assert len(food_lines) == 2
+    assert "EXP-VIP-01" in food_lines[1]
+
+    r_food_pending = client.get(
+        f"/api/v1/admin/reports/food-checkins/csv?event_id={EVENT_ID}&food_status=PENDING&search=EXP-VIP-01",
+        headers=sa_headers,
+    )
+    assert r_food_pending.status_code == 200
+    assert len(r_food_pending.text.strip().splitlines()) == 1

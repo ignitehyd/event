@@ -1,6 +1,6 @@
 import csv
 import io
-from typing import Optional
+from typing import Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from app.config import settings
 from app.db import db
@@ -185,7 +185,7 @@ def list_bookings(
     event_filter = "WHERE b.event_id = %s" if event_id else ""
     rows = db.fetch_all(
         f"""
-        SELECT b.*, t.id AS ticket_id, t.ticket_code, t.admits_total, t.admits_used, t.status AS ticket_status
+        SELECT b.*, t.id AS ticket_id, t.ticket_code, t.admits_total, t.admits_used, t.food_claimed, t.status AS ticket_status
         FROM bookings b
         LEFT JOIN tickets t ON t.booking_id = b.id
         {event_filter}
@@ -374,10 +374,23 @@ def settlement_receipt(
 def bookings_csv(
     event_id: Optional[str] = Query(default=None),
     offline_only: bool = Query(default=False),
+    search: Optional[str] = Query(default=None),
+    booking_status: Optional[str] = Query(default=None),
+    tier_filter: Optional[str] = Query(default=None),
+    gate_status: Optional[Literal["ALL", "VALIDATED", "PENDING"]] = Query(default=None),
+    food_status: Optional[Literal["ALL", "REDEEMED", "PENDING"]] = Query(default=None),
     staff: dict = Depends(require_roles("EVENT_MANAGER", "ADMIN")),
 ):
     _assert_event_scope(staff, event_id)
-    csv_text = export_bookings_csv(event_id=event_id, offline_only=offline_only)
+    csv_text = export_bookings_csv(
+        event_id=event_id,
+        offline_only=offline_only,
+        search=search,
+        booking_status=booking_status,
+        tier_filter=tier_filter,
+        gate_status=gate_status,
+        food_status=food_status,
+    )
     filename = "ignite-hyd-offline-cash.csv" if offline_only else "ignite-hyd-bookings.csv"
     return Response(
         content=csv_text,
@@ -389,11 +402,23 @@ def bookings_csv(
 @router.get("/reports/food-checkins/csv")
 def food_checkins_csv(
     event_id: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+    booking_status: Optional[str] = Query(default=None),
+    tier_filter: Optional[str] = Query(default=None),
+    gate_status: Optional[Literal["ALL", "VALIDATED", "PENDING"]] = Query(default=None),
+    food_status: Optional[Literal["ALL", "REDEEMED", "PENDING"]] = Query(default=None),
     staff: dict = Depends(require_roles("EVENT_MANAGER", "ADMIN")),
 ):
     _assert_event_scope(staff, event_id)
     return Response(
-        content=export_food_checkins_csv(event_id=event_id),
+        content=export_food_checkins_csv(
+            event_id=event_id,
+            search=search,
+            booking_status=booking_status,
+            tier_filter=tier_filter,
+            gate_status=gate_status,
+            food_status=food_status,
+        ),
         media_type="text/csv",
         headers={"Content-Disposition": "attachment; filename=ignite-hyd-food-checkins.csv"},
     )

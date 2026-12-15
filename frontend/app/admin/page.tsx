@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { AlertTriangle, BarChart3, Download, IndianRupee, LifeBuoy, LogOut, MapPin, Menu, PanelLeftClose, PanelLeftOpen, QrCode, RefreshCw, Shield, Tag, Utensils, Users, Wallet, X } from "lucide-react";
+import { AlertTriangle, BarChart3, Check, Download, IndianRupee, LifeBuoy, LogOut, MapPin, Menu, PanelLeftClose, PanelLeftOpen, QrCode, RefreshCw, Shield, Tag, Utensils, Users, Wallet, X } from "lucide-react";
 import { StaffHeader } from "@/components/StaffHeader";
 import { supabase } from "@/lib/supabase";
 import { apiDownload, apiFetch } from "@/lib/api";
@@ -45,6 +45,7 @@ interface AdminBooking {
   ticket_code: string | null;
   admits_total: number | null;
   admits_used: number | null;
+  food_claimed?: number | null;
   ticket_status: string | null;
   tier_summary?: string | null;
   tier_names?: string[];
@@ -175,6 +176,9 @@ interface OperationReportRow {
   staff_name?: string | null;
   booking_status?: string;
   ticket_status?: string | null;
+  admits_total?: number | null;
+  admits_used?: number | null;
+  food_claimed?: number | null;
 }
 
 interface OperationsReportResponse {
@@ -243,6 +247,51 @@ function toLocalDateTime(value: string) {
 function formatDateTime(value: string) {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString("en-IN");
+}
+
+function TicketCodeCell({ ticketCode, ticketStatus }: { ticketCode: string | null; ticketStatus: string | null | undefined }) {
+  return (
+    <td className="bg-amber-500/10 px-3 py-3 text-center">
+      <div className="font-mono text-sm font-extrabold tracking-widest text-amber-300">
+        {ticketCode || "—"}
+      </div>
+      {ticketStatus && (
+        <div className="mt-1 text-[10px] font-semibold text-zinc-500">{ticketStatus}</div>
+      )}
+    </td>
+  );
+}
+
+function ValidationTickCell({
+  used,
+  total,
+  validatedLabel,
+  pendingTitle,
+  validatedTitlePrefix,
+}: {
+  used: number;
+  total: number;
+  validatedLabel: string;
+  pendingTitle: string;
+  validatedTitlePrefix: string;
+}) {
+  const isValidated = used > 0;
+  return (
+    <td className="px-3 py-3 text-center">
+      {isValidated ? (
+        <div
+          className="inline-flex items-center gap-1 font-bold text-emerald-400"
+          title={`${validatedTitlePrefix} (${used}/${total})`}
+        >
+          <Check className="h-4 w-4 stroke-[2.75]" aria-hidden="true" />
+          <span className="sr-only">{validatedLabel}</span>
+          {total > 1 && <span className="text-[11px]">{used}/{total}</span>}
+        </div>
+      ) : (
+        <span className="text-zinc-500" title={pendingTitle}>—</span>
+      )}
+    </td>
+  );
 }
 
 type KpiTone = "amber" | "emerald" | "rose" | "teal" | "indigo" | "orange";
@@ -388,6 +437,8 @@ export default function AdminDashboardPage() {
   const [recordSearch, setRecordSearch] = useState("");
   const [bookingStatusFilter, setBookingStatusFilter] = useState("ALL");
   const [bookingTierFilter, setBookingTierFilter] = useState("ALL");
+  const [bookingGateFilter, setBookingGateFilter] = useState<"ALL" | "VALIDATED" | "PENDING">("ALL");
+  const [bookingFoodFilter, setBookingFoodFilter] = useState<"ALL" | "REDEEMED" | "PENDING">("ALL");
   const [recordsError, setRecordsError] = useState<string | null>(null);
   const [pricing, setPricing] = useState<PricingRow[]>([]);
   const [priceEdits, setPriceEdits] = useState<Record<string, string>>({});
@@ -1095,6 +1146,27 @@ export default function AdminDashboardPage() {
     router.push("/auth/login");
   };
 
+  const buildBookingExportQuery = (offlineOnly = false) => {
+    const params = new URLSearchParams();
+    if (eventId) params.set("event_id", eventId);
+    if (offlineOnly) params.set("offline_only", "true");
+    if (recordSearch.trim()) params.set("search", recordSearch.trim());
+    if (bookingStatusFilter !== "ALL") params.set("booking_status", bookingStatusFilter);
+    if (bookingTierFilter !== "ALL") params.set("tier_filter", bookingTierFilter);
+    if (bookingGateFilter !== "ALL") params.set("gate_status", bookingGateFilter);
+    if (bookingFoodFilter !== "ALL") params.set("food_status", bookingFoodFilter);
+    const qs = params.toString();
+    return qs ? `?${qs}` : "";
+  };
+
+  const hasActiveBookingFilters = Boolean(
+    recordSearch.trim() ||
+    bookingStatusFilter !== "ALL" ||
+    bookingTierFilter !== "ALL" ||
+    bookingGateFilter !== "ALL" ||
+    bookingFoodFilter !== "ALL"
+  );
+
   const downloadReport = async (path: string, filename: string) => {
     if (!token) return;
     setStatusMsg(null);
@@ -1128,6 +1200,12 @@ export default function AdminDashboardPage() {
   const visibleBookings = filteredBookings.filter((booking) => {
     const statusOk = bookingStatusFilter === "ALL" || booking.status === bookingStatusFilter;
     if (!statusOk) return false;
+    const gateUsed = Number(booking.admits_used ?? 0);
+    if (bookingGateFilter === "VALIDATED" && gateUsed <= 0) return false;
+    if (bookingGateFilter === "PENDING" && gateUsed > 0) return false;
+    const foodUsed = Number(booking.food_claimed ?? 0);
+    if (bookingFoodFilter === "REDEEMED" && foodUsed <= 0) return false;
+    if (bookingFoodFilter === "PENDING" && foodUsed > 0) return false;
     if (bookingTierFilter === "ALL") return true;
     if (bookingTierFilter.startsWith("CAT:")) {
       const code = bookingTierFilter.slice(4);
@@ -1869,8 +1947,8 @@ export default function AdminDashboardPage() {
             </div>
           )}
 
-          <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+          <div className="mb-4 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
               <label className="sr-only" htmlFor="admin-record-search">Search records</label>
               <input
                 id="admin-record-search"
@@ -1911,11 +1989,33 @@ export default function AdminDashboardPage() {
                       </option>
                     ))}
                   </select>
+                  <label className="sr-only" htmlFor="booking-gate-filter">Filter by gate validation</label>
+                  <select
+                    id="booking-gate-filter"
+                    value={bookingGateFilter}
+                    onChange={(event) => setBookingGateFilter(event.target.value as "ALL" | "VALIDATED" | "PENDING")}
+                    className="min-h-10 rounded-xl border border-zinc-800 bg-zinc-900 px-3 text-sm text-white"
+                  >
+                    <option value="ALL">Gate: All</option>
+                    <option value="VALIDATED">Gate: Validated</option>
+                    <option value="PENDING">Gate: Pending</option>
+                  </select>
+                  <label className="sr-only" htmlFor="booking-food-filter">Filter by food redemption</label>
+                  <select
+                    id="booking-food-filter"
+                    value={bookingFoodFilter}
+                    onChange={(event) => setBookingFoodFilter(event.target.value as "ALL" | "REDEEMED" | "PENDING")}
+                    className="min-h-10 rounded-xl border border-zinc-800 bg-zinc-900 px-3 text-sm text-white"
+                  >
+                    <option value="ALL">Food: All</option>
+                    <option value="REDEEMED">Food: Redeemed</option>
+                    <option value="PENDING">Food: Pending</option>
+                  </select>
                 </>
               )}
             </div>
             {portalSection === "bookings" && (
-              <p className="text-xs text-zinc-400">
+              <p className="shrink-0 text-xs text-zinc-400">
                 Showing {visibleBookings.length} of {bookings.length} recent bookings
               </p>
             )}
@@ -1923,13 +2023,15 @@ export default function AdminDashboardPage() {
 
           {portalSection === "bookings" ? (
             <div className="overflow-x-auto rounded-xl border border-zinc-800">
-              <table className="w-full min-w-[1080px] text-left text-xs">
+              <table className="w-full min-w-[1220px] text-left text-xs">
                 <thead className="bg-zinc-900 text-zinc-400">
                   <tr>
                     <th className="px-3 py-3">Booking</th>
                     <th className="px-3 py-3">Attendee</th>
                     <th className="px-3 py-3">Pass tier</th>
-                    <th className="px-3 py-3">Ticket</th>
+                    <th className="bg-amber-500/10 px-3 py-3 text-center text-amber-300">Ticket code</th>
+                    <th className="px-3 py-3 text-center">Gate</th>
+                    <th className="px-3 py-3 text-center">Food</th>
                     <th className="px-3 py-3">Admits</th>
                     <th className="px-3 py-3">Amount</th>
                     <th className="px-3 py-3">Payment / status</th>
@@ -1938,7 +2040,12 @@ export default function AdminDashboardPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-800">
-                  {visibleBookings.map((booking) => (
+                  {visibleBookings.map((booking) => {
+                    const admitsTotal = Number(booking.admits_total ?? 0);
+                    const admitsUsed = Number(booking.admits_used ?? 0);
+                    const foodClaimed = Number(booking.food_claimed ?? 0);
+
+                    return (
                     <tr key={booking.id} className="text-zinc-200">
                       <td className="px-3 py-3 font-semibold">{booking.booking_ref}</td>
                       <td className="px-3 py-3">
@@ -1965,12 +2072,23 @@ export default function AdminDashboardPage() {
                           {booking.tier_summary || "—"}
                         </div>
                       </td>
+                      <TicketCodeCell ticketCode={booking.ticket_code} ticketStatus={booking.ticket_status} />
+                      <ValidationTickCell
+                        used={admitsUsed}
+                        total={admitsTotal}
+                        validatedLabel="Gate validated"
+                        pendingTitle="Not checked in at gate"
+                        validatedTitlePrefix="Gate checked in"
+                      />
+                      <ValidationTickCell
+                        used={foodClaimed}
+                        total={admitsTotal}
+                        validatedLabel="Food redeemed"
+                        pendingTitle="Food not redeemed"
+                        validatedTitlePrefix="Food redeemed"
+                      />
                       <td className="px-3 py-3">
-                        <div>{booking.ticket_code || "—"}</div>
-                        {booking.ticket_status && <div className="mt-1 text-zinc-500">{booking.ticket_status}</div>}
-                      </td>
-                      <td className="px-3 py-3">
-                        {booking.admits_used ?? 0} / {booking.admits_total ?? 0}
+                        {admitsUsed} / {admitsTotal}
                       </td>
                       <td className="px-3 py-3">₹{Number(booking.total_amount).toLocaleString("en-IN")}</td>
                       <td className="px-3 py-3">
@@ -1990,10 +2108,11 @@ export default function AdminDashboardPage() {
                         )}
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                   {visibleBookings.length === 0 && (
                     <tr>
-                      <td colSpan={9} className="px-3 py-8 text-center text-zinc-500">
+                      <td colSpan={11} className="px-3 py-8 text-center text-zinc-500">
                         {bookings.length === 0 ? "No bookings available for this event." : "No bookings match the selected filters."}
                       </td>
                     </tr>
@@ -2045,14 +2164,18 @@ export default function AdminDashboardPage() {
             </div>
           )}
           <p className="mt-3 text-[11px] text-zinc-500">
-            Showing up to 200 most recent records. Use the CSV report for a complete booking export.
+            {portalSection === "bookings"
+              ? hasActiveBookingFilters
+                ? "Showing up to 200 most recent records. Exports include only records matching your active search and filters."
+                : "Showing up to 200 most recent records. Use the CSV report for a complete booking export."
+              : "Showing up to 200 most recent records."}
           </p>
           {portalSection === "bookings" && (
             <div className="mt-4 flex flex-wrap gap-2 border-t border-zinc-800 pt-4">
               <button
                 type="button"
                 onClick={() => downloadReport(
-                  `/admin/reports/bookings/csv?event_id=${encodeURIComponent(eventId ?? "")}`,
+                  `/admin/reports/bookings/csv${buildBookingExportQuery()}`,
                   "ignite-hyd-bookings.csv"
                 )}
                 className="inline-flex min-h-10 items-center gap-2 rounded-xl bg-zinc-800 px-3 py-2 text-xs font-bold text-white hover:bg-zinc-700"
@@ -2062,7 +2185,7 @@ export default function AdminDashboardPage() {
               <button
                 type="button"
                 onClick={() => downloadReport(
-                  `/admin/reports/bookings/csv?event_id=${encodeURIComponent(eventId ?? "")}&offline_only=true`,
+                  `/admin/reports/bookings/csv${buildBookingExportQuery(true)}`,
                   "ignite-hyd-offline-cash.csv"
                 )}
                 className="inline-flex min-h-10 items-center gap-2 rounded-xl bg-zinc-800 px-3 py-2 text-xs font-bold text-white hover:bg-zinc-700"
@@ -2072,7 +2195,7 @@ export default function AdminDashboardPage() {
               <button
                 type="button"
                 onClick={() => downloadReport(
-                  `/admin/reports/food-checkins/csv?event_id=${encodeURIComponent(eventId ?? "")}`,
+                  `/admin/reports/food-checkins/csv${buildBookingExportQuery()}`,
                   "ignite-hyd-food-checkins.csv"
                 )}
                 className="inline-flex min-h-10 items-center gap-2 rounded-xl bg-zinc-800 px-3 py-2 text-xs font-bold text-white hover:bg-zinc-700"
@@ -2287,25 +2410,68 @@ export default function AdminDashboardPage() {
             <div className="overflow-x-auto rounded-xl border border-zinc-800">
               <table className="w-full min-w-[760px] text-left text-xs">
                 <thead className="bg-zinc-900 text-zinc-400">
-                  <tr>
-                    <th className="px-3 py-3">Booking / attendee</th>
-                    <th className="px-3 py-3">Ticket</th>
-                    <th className="px-3 py-3">Status / count</th>
-                    <th className="px-3 py-3">Location / staff</th>
-                    <th className="px-3 py-3">Time</th>
-                  </tr>
+                  {operationsReportKind === "attendees" ? (
+                    <tr>
+                      <th className="px-3 py-3">Booking / attendee</th>
+                      <th className="bg-amber-500/10 px-3 py-3 text-center text-amber-300">Ticket code</th>
+                      <th className="px-3 py-3 text-center">Gate</th>
+                      <th className="px-3 py-3 text-center">Food</th>
+                      <th className="px-3 py-3">Status / admits</th>
+                      <th className="px-3 py-3">Time</th>
+                    </tr>
+                  ) : (
+                    <tr>
+                      <th className="px-3 py-3">Booking / attendee</th>
+                      <th className="px-3 py-3">Ticket</th>
+                      <th className="px-3 py-3">Status / count</th>
+                      <th className="px-3 py-3">Location / staff</th>
+                      <th className="px-3 py-3">Time</th>
+                    </tr>
+                  )}
                 </thead>
                 <tbody className="divide-y divide-zinc-800">
-                  {operationsRows.map((row) => (
-                    <tr key={row.id ?? row.booking_id ?? `${row.booking_ref}-${row.ticket_code}`} className="text-zinc-200">
-                      <td className="px-3 py-3"><strong>{row.booking_ref}</strong><div>{row.buyer_name}</div><div className="text-zinc-500">{row.buyer_email}</div></td>
-                      <td className="px-3 py-3">{row.ticket_code ?? "—"}</td>
-                      <td className="px-3 py-3">{row.booking_status ?? row.method ?? row.ticket_status ?? "—"}<div className="text-zinc-400">{row.headcount_entered ?? row.quantity ?? ""}</div></td>
-                      <td className="px-3 py-3">{row.gate_location ?? row.counter ?? "—"}<div className="text-zinc-500">{row.staff_name ?? ""}</div></td>
-                      <td className="px-3 py-3 text-zinc-400">{formatDateTime(row.scanned_at ?? row.claimed_at ?? row.created_at ?? "")}</td>
-                    </tr>
-                  ))}
-                  {!operationsBusy && operationsRows.length === 0 && <tr><td colSpan={5} className="px-3 py-8 text-center text-zinc-500">No records match this report.</td></tr>}
+                  {operationsRows.map((row) => {
+                    if (operationsReportKind === "attendees") {
+                      const admitsTotal = Number(row.admits_total ?? 0);
+                      const admitsUsed = Number(row.admits_used ?? 0);
+                      const foodClaimed = Number(row.food_claimed ?? 0);
+                      return (
+                        <tr key={row.id ?? row.booking_id ?? `${row.booking_ref}-${row.ticket_code}`} className="text-zinc-200">
+                          <td className="px-3 py-3"><strong>{row.booking_ref}</strong><div>{row.buyer_name}</div><div className="text-zinc-500">{row.buyer_email}</div></td>
+                          <TicketCodeCell ticketCode={row.ticket_code} ticketStatus={row.ticket_status} />
+                          <ValidationTickCell
+                            used={admitsUsed}
+                            total={admitsTotal}
+                            validatedLabel="Gate validated"
+                            pendingTitle="Not checked in at gate"
+                            validatedTitlePrefix="Gate checked in"
+                          />
+                          <ValidationTickCell
+                            used={foodClaimed}
+                            total={admitsTotal}
+                            validatedLabel="Food redeemed"
+                            pendingTitle="Food not redeemed"
+                            validatedTitlePrefix="Food redeemed"
+                          />
+                          <td className="px-3 py-3">
+                            <div>{row.booking_status ?? "—"}</div>
+                            <div className="text-zinc-400">{admitsUsed} / {admitsTotal} admits</div>
+                          </td>
+                          <td className="px-3 py-3 text-zinc-400">{formatDateTime(row.created_at ?? "")}</td>
+                        </tr>
+                      );
+                    }
+                    return (
+                      <tr key={row.id ?? row.booking_id ?? `${row.booking_ref}-${row.ticket_code}`} className="text-zinc-200">
+                        <td className="px-3 py-3"><strong>{row.booking_ref}</strong><div>{row.buyer_name}</div><div className="text-zinc-500">{row.buyer_email}</div></td>
+                        <td className="px-3 py-3">{row.ticket_code ?? "—"}</td>
+                        <td className="px-3 py-3">{row.booking_status ?? row.method ?? row.ticket_status ?? "—"}<div className="text-zinc-400">{row.headcount_entered ?? row.quantity ?? ""}</div></td>
+                        <td className="px-3 py-3">{row.gate_location ?? row.counter ?? "—"}<div className="text-zinc-500">{row.staff_name ?? ""}</div></td>
+                        <td className="px-3 py-3 text-zinc-400">{formatDateTime(row.scanned_at ?? row.claimed_at ?? row.created_at ?? "")}</td>
+                      </tr>
+                    );
+                  })}
+                  {!operationsBusy && operationsRows.length === 0 && <tr><td colSpan={operationsReportKind === "attendees" ? 6 : 5} className="px-3 py-8 text-center text-zinc-500">No records match this report.</td></tr>}
                 </tbody>
               </table>
             </div>

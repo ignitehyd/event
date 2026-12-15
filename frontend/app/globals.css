@@ -915,6 +915,12 @@ body {
   font-family: var(--font-dm-sans), sans-serif;
 }
 
+@media (max-width: 767px) {
+  .staff-theme {
+    padding-bottom: calc(4.5rem + env(safe-area-inset-bottom));
+  }
+}
+
 .staff-theme .rounded-3xl,
 .staff-theme .rounded-2xl,
 .staff-theme .rounded-xl,
